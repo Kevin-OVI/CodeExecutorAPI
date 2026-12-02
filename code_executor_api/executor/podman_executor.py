@@ -139,26 +139,32 @@ class ExecutionEnvironment:
     half takes a lock; the caller's session lock is what keeps a concurrent write out.
     """
 
-    __slots__ = ("session", "language", "code", "container_name", "input_files")
+    __slots__ = ("session", "language", "code", "internet_access", "container_name", "input_files")
 
-    def __init__(self, session: Session, language: str, code: str, input_files: dict[str, _Signature]):
+    def __init__(
+            self, session: Session, language: str, code: str, internet_access: bool,
+            input_files: dict[str, _Signature],
+    ):
         if language not in LANGUAGES:
             raise ValueError(f"Unsupported language: {language}")
         self.session = session
         self.language = language
         self.code = code
+        self.internet_access = internet_access
 
         self.container_name = f"ce_{secrets.token_urlsafe(16)}"
 
         self.input_files = input_files
 
     @classmethod
-    async def create(cls, session: Session, language: str, code: str) -> "ExecutionEnvironment":
+    async def create(
+            cls, session: Session, language: str, code: str, *, internet_access: bool,
+    ) -> "ExecutionEnvironment":
         """Stamp the session's files and return an environment ready to run.
 
         A factory because taking the snapshot is an await, which a constructor cannot do.
         """
-        return cls(session, language, code, await _snapshot_session(session))
+        return cls(session, language, code, internet_access, await _snapshot_session(session))
 
     async def run_container(self) -> ExecutionResult:
         return_code = -1
@@ -196,7 +202,12 @@ class ExecutionEnvironment:
                 # file helper creates them owned by that same uid.
                 f"--user={CONTAINER_USER_ID}:{CONTAINER_USER_ID}",
                 "--ipc=none",
-                f"--net={CONTAINER_NETWORK}",
+                # CONTAINER_NETWORK unless the request asked for no internet access, in which
+                # case `none` gives the container a fresh, empty network namespace: it keeps a
+                # loopback interface and nothing else, so the code cannot resolve names, reach
+                # the outside world, or route back to the host - the API included - which is
+                # strictly tighter than any bridge with a firewall rule on it.
+                (f"--net={CONTAINER_NETWORK}" if self.internet_access else "--net=none"),
                 "--sysctl", f"net.ipv4.ping_group_range={CONTAINER_USER_ID} {CONTAINER_USER_ID}",
                 "--tmpfs", f"/tmp:rw,nosuid,nodev,exec,size={CONTAINER_TMPFS_SIZE}",
                 "--interactive", "--tty", "--rm",
@@ -273,8 +284,8 @@ class ExecutionEnvironment:
         return changed_files, sorted(self.input_files.keys() - current_files.keys())
 
 
-async def run_code_async(session: Session, language: str, code: str) -> CodeExecutionResult:
-    environment = await ExecutionEnvironment.create(session, language, code)
+async def run_code_async(session: Session, language: str, code: str, *, internet_access: bool) -> CodeExecutionResult:
+    environment = await ExecutionEnvironment.create(session, language, code, internet_access=internet_access)
     execution_result = await environment.run_container()
     changed_files, deleted_files = await environment.collect_changes()
     return CodeExecutionResult(

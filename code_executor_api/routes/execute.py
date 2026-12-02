@@ -17,7 +17,7 @@ from ..sessions import (
     SessionNotFound,
     SessionResourceLimitReached,
 )
-from ..validation import ValidationError, validate_code, validate_language
+from ..validation import ValidationError, parse_internet_access, validate_code, validate_language
 
 __all__ = ("handle_execute",)
 LOGGER = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ async def handle_execute(request: web.Request) -> web.Response:
             session_id = session.id
             language: str | None = None
             code: str | None = None
+            internet_access: str | None = None
             staged: list[tuple[str, str]] = []
 
             try:
@@ -65,6 +66,13 @@ async def handle_execute(request: web.Request) -> web.Response:
                                 raise ValidationError("Language is unsupported") from None
                         elif part.name == "code":
                             code = await _read_text_part(part, MAX_CODE_LENGTH)
+                        elif part.name == "internet_access":
+                            try:
+                                internet_access = (await _read_text_part(part, 64)).strip()
+                            except web.HTTPRequestEntityTooLarge:
+                                # As with `language`: the longest valid value is "false", so an
+                                # over-long one is an invalid value, not a request-size problem.
+                                raise ValidationError("'internet_access' must be 'true' or 'false'") from None
                         elif part.name == "attachments":
                             if part.filename is None:
                                 return web.json_response({"error": "attachments parts must be files"}, status=400)
@@ -85,6 +93,7 @@ async def handle_execute(request: web.Request) -> web.Response:
 
                 validate_language(language)
                 validate_code(code)
+                allow_network = parse_internet_access(internet_access)
                 assert language is not None and code is not None
 
                 # Each entry leaves the list before its commit, which deals with the staged file
@@ -102,7 +111,7 @@ async def handle_execute(request: web.Request) -> web.Response:
                         await session.discard_staged_file(normalised_sub_path, temporary_name)
 
             async with session_manager.execution_slot():
-                result = await run_code_async(session, language, code)
+                result = await run_code_async(session, language, code, internet_access=allow_network)
 
                 # Split the run's changed files into what this response carries and what it
                 # only names. Everything is opened up front because the JSON part comes first

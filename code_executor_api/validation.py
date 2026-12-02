@@ -47,3 +47,19 @@ def validate_code(code: str | None):
         raise ValidationError("Missing 'code' field")
     if "\x00" in code:
         raise ValidationError("Null bytes are not allowed in code")
+
+
+def parse_internet_access(value: str | None) -> bool:
+    """Turn the optional `internet_access` field into whether the container gets a network.
+
+    Absent means the sandbox's default - the configured network - so an existing client that
+    has never heard of the field keeps the behaviour it had. Anything but the two literals is
+    refused rather than guessed at: a client asking for no network must not silently get one.
+    """
+    if value is None:
+        return True
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise ValidationError("'internet_access' must be 'true' or 'false'")

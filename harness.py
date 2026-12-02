@@ -122,11 +122,16 @@ async def _execute(
         *,
         session_id: str | None = None,
         attachments: dict[str, bytes] | None = None,
+        internet_access: bool | None = None,
         expected_status: int = 200,
 ) -> dict | None:
     form = aiohttp.FormData(default_to_multipart=True)
     form.add_field("language", language)
     form.add_field("code", code)
+    # Only sent when a check asks for it: omitting the field is the default the API documents,
+    # and every other check should exercise exactly that.
+    if internet_access is not None:
+        form.add_field("internet_access", "true" if internet_access else "false")
     for filename, content in (attachments or {}).items():
         form.add_field("attachments", content, filename=filename, content_type="application/octet-stream")
 
@@ -1039,6 +1044,8 @@ async def check_execute_field_validation(session: aiohttp.ClientSession, api_url
 
     cases.append(("a missing language field", form(code="print(1)")))
     cases.append(("a missing code field", form(language="python")))
+    cases.append(("an internet_access value that is not a boolean",
+                  form(language="python", code="print(1)", internet_access="maybe")))
     cases.append(("a NUL byte in code", form(language="python", code="print('a\x00b')")))
 
     failures = []
@@ -1649,6 +1656,75 @@ async def check_outbound_network(session: aiohttp.ClientSession, api_url: str, c
         f"If this environment simply has no egress, skip this check: {output!r}"
     )
     print("Outbound DNS and TCP both work from inside the sandbox (as expected)")
+
+
+async def check_internet_access_disabled(session: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
+    """`internet_access=false` gives the container a loopback interface and nothing else.
+
+    That is what `--net=none` buys over the default bridge: no name resolution, no outbound
+    connection, and no default route, so there is also no way back to the host or to the API.
+    Because it is a tightening, the request itself has to be able to ask for it - and, just as
+    importantly, omitting the field has to keep granting the network, which is why this check
+    runs the same probe twice rather than once.
+
+    The probe writes a file as well: a container that fails to start would also report no
+    network, and the attachment is what tells the two apart.
+    """
+    probe = (
+        "import json, socket\n"
+        "report = {}\n"
+        "try:\n"
+        "    socket.gethostbyname('example.com')\n"
+        "    report['resolved'] = True\n"
+        "except OSError:\n"
+        "    report['resolved'] = False\n"
+        "try:\n"
+        "    connection = socket.create_connection(('1.1.1.1', 53), timeout=5)\n"
+        "    connection.close()\n"
+        "    report['connected'] = True\n"
+        "except OSError:\n"
+        "    report['connected'] = False\n"
+        "report['interfaces'] = sorted(name for _, name in socket.if_nameindex())\n"
+        "with open('/proc/net/route') as routes:\n"
+        "    report['default_route'] = any(row.split()[1] == '00000000' for row in routes.readlines()[1:])\n"
+        "open('offline.txt', 'w').write('written without a network')\n"
+        "print(json.dumps(report))"
+    )
+
+    result = await _execute(session, api_url, "python", probe, session_id=session_id, internet_access=False)
+    output = _plain(result["output"]).strip()
+    assert result["return_code"] == 0, f"The offline probe itself failed to run: {output[-300:]!r}"
+    report = json.loads(output.split("\n")[-1])
+    print(f"internet_access=false probe: resolved={report['resolved']} connected={report['connected']} "
+          f"default_route={report['default_route']} interfaces={report['interfaces']}")
+
+    assert not report["resolved"], (
+        "Executed code resolved a name with internet_access=false -- the container still has a "
+        "network. --net=none is what the field must select in podman_executor.py."
+    )
+    assert not report["connected"], (
+        "Executed code opened a TCP connection with internet_access=false, so the container still "
+        "has outbound access"
+    )
+    assert not report["default_route"], (
+        f"Executed code sees a default route with internet_access=false: {report!r}"
+    )
+    assert result["files"].get("offline.txt") == b"written without a network", (
+        "The offline run did not report its attachment, so it is not clear the container ran at all "
+        f"(files: {sorted(result['files'])})"
+    )
+    print("internet_access=false: no DNS, no TCP, no default route, files still written (as expected)")
+
+    # The default direction. An air-gapped host cannot tell "the default is still true" from
+    # "the default flipped", so that case is reported rather than failed.
+    online = await _execute(session, api_url, "python", probe, session_id=session_id)
+    online_output = _plain(online["output"]).strip()
+    assert online["return_code"] == 0, f"The default-network probe itself failed to run: {online_output[-300:]!r}"
+    online_report = json.loads(online_output.split("\n")[-1])
+    if online_report["connected"]:
+        print("Omitting the field still reaches 1.1.1.1:53 (as expected: the default is true)")
+    else:
+        print("No egress on this host either, so the default direction is not asserted here")
 
 
 async def check_ping_without_net_raw(session: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
@@ -2317,6 +2393,8 @@ CHECKS: tuple[Check, ...] = (
           summary="output past MAX_OUTPUT_SIZE truncates without failing the run"),
     Check("outbound_network", check_outbound_network, group="network",
           summary="the sandbox has outbound DNS and TCP, as --net=bridge intends"),
+    Check("internet_access_disabled", check_internet_access_disabled, group="network",
+          summary="internet_access=false leaves the sandbox with loopback only"),
     Check("api_unreachable_from_sandbox", check_api_unreachable_from_sandbox, group="network",
           summary="executed code cannot reach the API that is running it"),
     Check("ping_without_net_raw", check_ping_without_net_raw, group="network",

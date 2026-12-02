@@ -101,7 +101,7 @@ Read from the environment at import (see `code_executor_api/config.py`). A malfo
 | `CONTAINER_ULIMIT_FSIZE` | `268435456` | Bytes, per individual file |
 | `CONTAINER_RELATIVE_NICENESS` | `5` | Added to the API process's own niceness |
 | `CONTAINER_TMPFS_SIZE` | `64m` | Size of the container's `/tmp` |
-| `CONTAINER_NETWORK` | `bridge` | Podman network for executed code. The default reaches the host - see [Hardening](#hardening). Must be one that gets its own namespace: `host` makes `podman run` fail outright, because the container is also given `--sysctl net.ipv4.ping_group_range` (see [`ping` needs no capability](#ping-needs-no-capability)) |
+| `CONTAINER_NETWORK` | `bridge` | Podman network for executed code, i.e. what `/execute` selects when `internet_access` is `true` or omitted. The default reaches the host - see [Hardening](#hardening). Must be one that gets its own namespace: `host` makes `podman run` fail outright, because the container is also given `--sysctl net.ipv4.ping_group_range` (see [`ping` needs no capability](#ping-needs-no-capability)) |
 | `PODMAN_IMAGE_PREFIX` | `code_executor` | Each language runs in `<prefix>-<environment>` (see [Sandbox images](#sandbox-images)); must match the prefix `executor_images/build.sh` was run with |
 | `PODMAN_CHECK_TIMEOUT_SECONDS` | `5` | |
 | `SESSION_INACTIVITY_TIMEOUT_SECONDS` | `7200` | Seconds before an idle session is deleted |
@@ -174,6 +174,7 @@ curl -X DELETE http://127.0.0.1:40003/sessions/{session_id}/files/some/path.txt
   - both resolve relative paths and module specifiers against the session directory, so code can read and import files already in the session
 - `code` (text field)
 - `attachments` (optional file parts, filename = sub_path) - created/overwritten in the session before execution
+- `internet_access` (optional text field, `true` or `false`, default `true`) - `false` runs the container with `--net=none`, so executed code gets a loopback interface and nothing else: it cannot resolve names, reach the internet, or route back to the host, the API or the other sessions sharing `CONTAINER_NETWORK`. Worth asking for when the code has no use for the network. Anything other than `true`/`false` is a `400`
 
 Response is `multipart/mixed`: the first part is `application/json` -
 
@@ -223,9 +224,9 @@ Each check is handed its own freshly created session and its own is deleted afte
 | `sandbox` | Read-only root filesystem, symlink containment, that the container uid is a subordinate one rather than the service account, `RLIMIT_NOFILE`, and (heavy) that `MAX_MEMORY` kills rather than hangs, `CONTAINER_PIDS_LIMIT` bounds process creation without breaking the session, and `MAX_OUTPUT_SIZE` truncates without failing the run |
 | `results` | Change detection including cases a naive `(size, mtime)` stamp would miss, the `MAX_RESULT_ATTACHMENTS` cap and its `omitted_files`, that `deleted_files` is never truncated, that a non-UTF-8 filename is omitted rather than fatal, and that awkward filenames (quotes, newlines, spaces, non-ASCII, nested paths) survive `Content-Disposition` exactly |
 | `errors` | The documented status codes for malformed `/execute` and `/sessions` requests, and that a rejected request leaves neither attachments nor session slots behind |
-| `network` | That the sandbox has the outbound access `CONTAINER_NETWORK` intends, and that executed code **cannot** reach the API that is running it |
+| `network` | That the sandbox has the outbound access `CONTAINER_NETWORK` intends, that `internet_access=false` takes it away without breaking the run, and that executed code **cannot** reach the API that is running it |
 
-The `network` group needs outbound access from the container; skip it with `--skip network` where there is none.
+The `network` group needs outbound access from the container; skip it with `--skip network` where there is none. `internet_access_disabled` is the exception - it only asserts that the network is absent, so it runs anywhere on its own.
 
 > `api_unreachable_from_sandbox` is worth reading the failure message of. The sandbox has a routable path back to the host, so a server bound beyond loopback is reachable from the code it executes - which can then exhaust `MAX_SESSIONS` and start further executions of its own, sidestepping the per-container limits. It cannot read other callers' files: session ids are not discoverable from inside. `HOST` defaults to `127.0.0.1` so this passes out of the box; if you bind wider, isolate `CONTAINER_NETWORK` instead. See [Hardening](#hardening).
 
@@ -290,7 +291,7 @@ Note that none of this is sandbox-specific. An unauthenticated API bound to `0.0
 
 ### Closing it
 
-Two independent controls. Neither depends on the other, and applying both is the intended production posture.
+Two independent controls. Neither depends on the other, and applying both is the intended production posture. A third, per-request control is available to callers.
 
 **1. Keep the API on loopback.** `HOST` defaults to `127.0.0.1`, so the default configuration is already closed. If you need remote callers, put a reverse proxy that terminates authentication in front of it rather than binding the API itself wider.
 
@@ -321,6 +322,12 @@ Verify both with the harness - `api_unreachable_from_sandbox` probes the host al
 
 ```bash
 python harness.py --only api_unreachable_from_sandbox outbound_network
+```
+
+**3. Ask for no network per execution.** The two controls above are deployment-wide. A caller that has no use for the network can close this path for its own runs instead, by sending `internet_access=false` on `/execute`: the container then starts with `--net=none` and never joins `CONTAINER_NETWORK` at all, so it has no route to the host, the API or any other session. It stays a request-level decision - the default is still `true` - so it complements controls 1 and 2 rather than replacing either. The harness's `internet_access_disabled` check asserts it, and needs no outbound access to do so:
+
+```bash
+python harness.py --only internet_access_disabled
 ```
 
 ### A container escape lands on a subordinate uid
