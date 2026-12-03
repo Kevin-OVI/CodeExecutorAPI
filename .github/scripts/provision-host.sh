@@ -22,7 +22,8 @@ REPO_DIR=${SERVICE_HOME}/CodeExecutorAPI
 SESSION_MOUNT=/var/lib/code_executor
 SESSION_IMAGE=${SESSION_MOUNT}.img
 SESSION_IMAGE_SIZE=4G
-# The eight sandbox images and the session filesystem together need about 12 GB.
+# The eight sandbox images, the session filesystem and the venv together need about 15 GB; the
+# floor leaves room for the pulls' scratch space.
 MIN_FREE_GB=20
 # The uid executed code runs as inside the container, from code_executor_api/config.py.
 CONTAINER_USER_ID=4000
@@ -34,16 +35,16 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "this script must run as root"
 
-log "Freeing disk space"
-# These toolchains are preinstalled for other kinds of job and play no part in this one; the
-# images the suite runs are pulled from GHCR.
-rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/lib/node_modules
-apt-get clean
+log "Checking free disk space"
+# Nothing is deleted: the ubuntu-24.04 image has a 145 GB disk with about 86 GB free, and this job
+# needs about 15 GB (8 GiB of images, the 4 GiB session filesystem, the venv). Deleting the
+# preinstalled toolchains took three and a half minutes of every run for space that was never going
+# to run out.
 df -h /
 available_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
 [ -n "$available_gb" ] || die "could not read the free space on /"
 [ "$available_gb" -ge "$MIN_FREE_GB" ] || \
-    die "only ${available_gb}G free on /, the images and the session filesystem need about 12G"
+    die "only ${available_gb}G free on /, the images and the session filesystem need about 15G"
 
 log "Installing Podman and the rootless plumbing"
 # Most of the rootless packages are only Recommends of podman, so they are named explicitly:
