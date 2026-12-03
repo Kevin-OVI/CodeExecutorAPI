@@ -160,18 +160,23 @@ runuser -u "$SERVICE_USER" -- env HOME="$SERVICE_HOME" "${REPO_DIR}/.venv/bin/py
 
 log "Checking the Podman setup"
 runtime_dir=/run/user/${SERVICE_UID}
-# The account's own commands run from a clean environment. The step inherits the runner's HOME and
-# XDG_* paths, all of them pointing into /home/runner, which this account cannot traverse - and
-# podman resolves its rootless config and storage from them, so it fails with
-# "stat /home/runner/.config/containers/storage.conf: permission denied" rather than a missing file.
+# The account's own commands run from a clean environment, and from its own home. The step inherits
+# the runner's HOME and XDG_* paths, all of them pointing into /home/runner, which this account
+# cannot traverse - podman resolves its rootless config and storage from them and fails with
+# "stat /home/runner/.config/containers/storage.conf: permission denied" - and it inherits the
+# runner's working directory too, which the helpers it spawns cannot chdir into
+# ("cannot chdir to /home/runner/work/...: Permission denied").
 as_service() {
-    runuser -u "$SERVICE_USER" -- env -i \
-        HOME="$SERVICE_HOME" \
-        USER="$SERVICE_USER" \
-        LOGNAME="$SERVICE_USER" \
-        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-        XDG_RUNTIME_DIR="$runtime_dir" \
-        "$@"
+    (
+        cd "$SERVICE_HOME" || exit 1
+        runuser -u "$SERVICE_USER" -- env -i \
+            HOME="$SERVICE_HOME" \
+            USER="$SERVICE_USER" \
+            LOGNAME="$SERVICE_USER" \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            XDG_RUNTIME_DIR="$runtime_dir" \
+            "$@"
+    )
 }
 if ! rootless=$(as_service podman info --format '{{.Host.Security.Rootless}}'); then
     # Dumped before dying: under `set -e` a failing substitution would otherwise end the script

@@ -13,6 +13,9 @@ set -euo pipefail
 # resolves its rootless config and storage from them (see run-suite.sh). HOME and XDG_RUNTIME_DIR
 # are passed in by the workflow and are the only ones wanted.
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+# Podman spawns helpers that inherit the working directory, and the step's is the runner's
+# workspace, which this account cannot enter.
+cd "${HOME:?HOME must be set}"
 
 IMAGE_PREFIX=${IMAGE_PREFIX:?IMAGE_PREFIX must be set, e.g. ghcr.io/owner/code-executor}
 # The full commit sha, so a run tests the images built from the same commit when they exist. Falls

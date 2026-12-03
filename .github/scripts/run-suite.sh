@@ -32,6 +32,11 @@ export HOME=${HOME:-/home/$(id -un)}
 # /home/runner/.config/containers/storage.conf: permission denied". The two above are the only ones
 # wanted; the rest are the runner's, not this account's.
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+# Podman also spawns helpers that inherit the working directory, and the step starts this script in
+# the runner's workspace, which this account cannot enter ("cannot chdir to
+# /home/runner/work/...: Permission denied"). The checkout copied for the service account is both
+# readable and where pytest has to run anyway.
+cd "$REPO_DIR" || { printf 'error: cannot enter %s\n' "$REPO_DIR" >&2; exit 1; }
 
 PASSES=(main tuned fsize capacity)
 
