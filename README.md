@@ -274,6 +274,23 @@ xfs_quota -x -c 'state' /var/lib/code_executor   # Project quota state: ON, Enfo
 
 Then start the server with `SESSION_ROOT_DIRECTORY=/var/lib/code_executor/sessions` and `SESSION_QUOTA_MOUNTPOINT=/var/lib/code_executor`, and run `python -m pytest --check-quota`. The mount does not survive a reboot, which is the point - it is a test fixture, not the deployment recipe in [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota).
 
+### Continuous integration
+
+`.github/workflows/tests.yml` runs the whole suite on every push, against a real deployment: `.github/scripts/provision-host.sh` builds one on the runner - rootless Podman under a dedicated `codeexec` account, an XFS `prjquota` loop mount for the sessions, the [sandbox images](#sandbox-images) pulled from GHCR. It follows the deployment above rather than a simplified one, because what it covers only exists once Podman, the bind mount and the project quota are real.
+
+No single server configuration satisfies every group - `capacity` wants limits the other groups need headroom under, and `fsize` wants a per-file cap too small for `csharp` to build under - so the suite runs as four passes (`.github/scripts/run-suite.sh`), each with its own API process, port and session root:
+
+| Pass | Groups | Server configuration | Suite flags |
+|---|---|---|---|
+| `main` | `core`, `languages`, `sandbox`, `results`, `errors`, `network`, `host`, `quota` | production defaults | `--check-host --check-quota` |
+| `tuned` | `timeout`, `lock`, `sweep` | `EXECUTION_TIMEOUT=8`, `SESSION_LOCK_WAIT_TIMEOUT_SECONDS=2`, `SESSION_INACTIVITY_TIMEOUT_SECONDS=5`, `SESSION_SWEEP_INTERVAL_SECONDS=2` | `--check-timeout --check-lock --check-sweep --execution-timeout 8 --lock-wait-timeout 2 --inactivity-timeout 5 --sweep-interval 2` |
+| `fsize` | `fsize` | `CONTAINER_ULIMIT_FSIZE=1048576` | `--check-fsize --max-file-size 1048576` |
+| `capacity` | `capacity` | `MAX_SESSIONS=4`, `MAX_CONCURRENT_EXECUTIONS=2`, `SESSION_EVICTION_MIN_IDLE_SECONDS=2` | `--check-capacity --max-sessions 4 --max-concurrent-executions 2 --eviction-min-idle 2` |
+
+`--check-all` is never used, and `--skip-heavy` never is either: the heavy tests only mean anything against a real deployment. A group added to `tests/conftest.py` fails the run until a pass claims it - `run-suite.sh` checks the four selections against `GROUPS` before starting a server.
+
+`.github/workflows/images.yml` builds and publishes the images to `ghcr.io/Kevin-OVI/code-executor-<environment>` whenever `executor_images/` changes, tagged `latest` and `sha-<7>`; the workflow itself derives the owner from `github.repository_owner`, so a fork publishes under its own account. The test job pulls the sha tag of its own commit, and falls back to `latest` with a warning when there is none - so a branch whose images were never built still runs, against whatever `main` last published. The packages are public, so pulling needs no credentials; the `GITHUB_TOKEN` the job passes anyway is what a private package would need.
+
 ## Hardening
 
 ### The sandbox can reach whatever the host exposes on its bridge

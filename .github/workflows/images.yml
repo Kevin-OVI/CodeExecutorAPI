@@ -1,0 +1,77 @@
+name: images
+
+# Builds the sandbox images and publishes them to GHCR, where the `tests` workflow pulls them.
+#
+# Only the image inputs are watched: a change to the suite, the API or the README has no bearing
+# on these layers, and rebuilding them is a slow job (seven toolchains, several GiB). Each image is
+# published under two tags - `latest` and `sha-<7>` - so a test run can ask for the images built
+# from its own commit and fall back to `latest` when this workflow has not run for it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - executor_images/**
+      - code_executor_api/languages.py
+      - .github/workflows/images.yml
+  workflow_dispatch:
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # build.sh tags `<prefix>-<environment>` and the API runs exactly that name with --pull=never, so
+  # the registry path is part of the prefix rather than something a later step retags.
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/code-executor
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
+
+      - name: Install podman
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman
+          podman --version
+
+      # Rootful on purpose: nothing runs these images here, so the storage mapping the build
+      # produces does not matter, and the pull into the API's rootless storage remaps ownership
+      # anyway. Publishing needs write access to packages in this repository, which GITHUB_TOKEN
+      # has through the permissions above; no personal access token is involved.
+      - name: Log in to GHCR
+        run: |
+          printf '%s' "$GITHUB_TOKEN" |
+            sudo podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+
+      - name: Build
+        run: |
+          sudo env HOME=/root PODMAN_IMAGE_PREFIX="$IMAGE_PREFIX" executor_images/build.sh
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          short_sha=${GITHUB_SHA::7}
+          for environment in base bash python node gcc java dotnet rust; do
+            image="$IMAGE_PREFIX-$environment"
+            sudo podman push "$image:latest"
+            sudo podman tag "$image:latest" "$image:sha-$short_sha"
+            sudo podman push "$image:sha-$short_sha"
+            echo "published $image:latest and $image:sha-$short_sha"
+          done
