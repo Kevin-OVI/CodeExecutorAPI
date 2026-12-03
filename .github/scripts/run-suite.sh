@@ -247,6 +247,7 @@ run_pass() {
     pytest_args+=("${values[@]}" --session-root "$root")
 
     printf '\n== %s pass: API on port %s, sessions in %s\n' "$name" "$port" "$root"
+    printf '   cwd: %s\n' "$PWD"
     printf '   server: %s\n' "${COMMON_ENV[*]} ${server_env[*]}"
     printf '   pytest: %s\n' "${pytest_args[*]}"
 
@@ -257,7 +258,21 @@ run_pass() {
         return 1
     fi
 
-    (cd "$REPO_DIR" && "$PYTHON" -m pytest "${pytest_args[@]}") 2>&1 | tee "${prefix}-pytest.log"
+    # The tests directory is passed explicitly rather than left to pytest.ini's `testpaths`.
+    # pytest preloads the conftest files of the paths it is handed *before* it parses the command
+    # line, and every option this suite takes - --api-url, --check-<group>, the value flags - is
+    # defined in tests/conftest.py. Left to testpaths, that loading depended on the ini being
+    # discovered, which on the runner it was not: pytest then rejected the options it needed in
+    # order to know about them ("unrecognized arguments: --api-url ..."), with rootdir inferred
+    # from the --session-root value instead.
+    (
+        cd "$REPO_DIR" || exit 1
+        exec "$PYTHON" -m pytest \
+            -c "$REPO_DIR/pytest.ini" \
+            --rootdir "$REPO_DIR" \
+            "${pytest_args[@]}" \
+            "$REPO_DIR/tests"
+    ) 2>&1 | tee "${prefix}-pytest.log"
     status=${PIPESTATUS[0]}
 
     stop_api

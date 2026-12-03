@@ -189,6 +189,14 @@ fi
     "podman is not running rootless for $SERVICE_USER ($rootless); without a user namespace executed code would run as a real host uid"
 printf 'podman reports rootless=%s for %s\n' "$rootless" "$SERVICE_USER"
 
+# Every session creation applies a project quota through exactly this delegation, with directory
+# paths among the arguments (code_executor_api/sessions.py builds the same shape). A sudoers rule
+# that does not match would turn all of them into 500s, so it is exercised here instead.
+if ! as_service sudo -n /usr/sbin/xfs_quota -x -c 'state' "$SESSION_MOUNT" >/dev/null; then
+    die "sudo -n /usr/sbin/xfs_quota failed for $SERVICE_USER, so every session creation would return 500 (see /etc/sudoers.d/code-executor-quota)"
+fi
+printf 'xfs_quota is delegated through sudo for %s (checked)\n' "$SERVICE_USER"
+
 controllers_file="/sys/fs/cgroup/user.slice/user-${SERVICE_UID}.slice/cgroup.controllers"
 [ -r "$controllers_file" ] || die "$controllers_file is missing, so user@${SERVICE_UID}.service is not running"
 controllers=$(cat "$controllers_file")
