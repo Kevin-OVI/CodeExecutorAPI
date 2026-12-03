@@ -40,13 +40,6 @@ cd "$REPO_DIR" || { printf 'error: cannot enter %s\n' "$REPO_DIR" >&2; exit 1; }
 
 PASSES=(main tuned fsize capacity)
 
-declare -A PASS_PORT=(
-    [main]=40003
-    [tuned]=40010
-    [fsize]=40011
-    [capacity]=40012
-)
-
 # Which groups each pass runs, space-separated. Together these are every group in
 # tests/conftest.py.
 declare -A PASS_GROUPS=(
@@ -99,6 +92,18 @@ join_or() {
         joined=${joined:+${joined} or }${group}
     done
     printf '%s' "$joined"
+}
+
+free_port() {
+    # Chosen per pass rather than fixed: a fixed number only works if it happens to be free on
+    # the runner image, and a bind conflict there reads as "the server did not start".
+    "$PYTHON" - <<'PY'
+import socket
+
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", 0))
+    print(probe.getsockname()[1])
+PY
 }
 
 check_images() {
@@ -188,8 +193,10 @@ start_api() {
     local waited=0
     while ! curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; do
         if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-            printf 'the server exited before it answered /health:\n'
+            printf 'the server exited before it answered /health on port %s:\n' "$port"
             cat "${prefix}-server.log"
+            printf 'listening sockets, for the case where the port was taken:\n'
+            ss -ltn 2>/dev/null | head -20 || true
             SERVER_PID=
             return 1
         fi
@@ -220,7 +227,8 @@ stop_api() {
 
 run_pass() {
     local name=$1
-    local port=${PASS_PORT[$name]}
+    local port
+    port=$(free_port) || { printf 'error: could not find a free port\n' >&2; return 1; }
     local root="${SESSION_MOUNT}/sessions/${name}"
     local prefix="${LOG_DIR}/pass-${name}"
     local status group
