@@ -43,10 +43,19 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
 
-      - name: Free disk space
+      # Nothing is deleted: the ubuntu-24.04 image has a 145 GB disk with ~86 GB free, and this job
+      # needs about 20 GB (8 GiB of images plus the build cache mounts). Deleting the preinstalled
+      # toolchains took three and a half minutes of every run for no space that was going to be
+      # needed. The floor is what a smaller runner image would trip, in one line instead of an
+      # ENOSPC halfway through the build.
+      - name: Check free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
           df -h /
+          available_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          if [ -z "$available_gb" ] || [ "$available_gb" -lt 20 ]; then
+            echo "::error::only ${available_gb}G free on /, the images and the build cache need about 20G"
+            exit 1
+          fi
 
       - name: Install podman
         run: |
