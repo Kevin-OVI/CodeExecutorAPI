@@ -1,0 +1,75 @@
+name: tests
+
+# Runs the whole acceptance suite against a real deployment on every push. The suite is black-box:
+# it needs rootless Podman with a subordinate id range, an XFS filesystem with project quotas for
+# the session directories, and the sandbox images - .github/scripts/provision-host.sh builds that
+# on the runner, mirroring CodeExecutorAPI-VM/setup_vm.sh. .github/scripts/run-suite.sh explains
+# why that is four API configurations rather than one; README "Tests" says what each pass covers.
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # Only needed while the sandbox images are private packages; harmless once they are public.
+  packages: read
+
+jobs:
+  acceptance:
+    name: Acceptance suite
+    # Pinned rather than `ubuntu-latest`: the runner's Podman and kernel are part of what the suite
+    # is exercising, so a silent image migration should be a deliberate change.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.sh tags `<prefix>-<environment>` and the API runs exactly that name with --pull=never,
+      # so the registry path is part of the prefix. Lowercased because OCI repository names have to
+      # be and `github.repository_owner` is not guaranteed to be (this repository's is "Kevin-OVI").
+      # Must match what .github/workflows/images.yml publishes under.
+      - name: Set the image prefix
+        run: echo "IMAGE_PREFIX=ghcr.io/${OWNER,,}/code-executor" >> "$GITHUB_ENV"
+        env:
+          OWNER: ${{ github.repository_owner }}
+
+      # Everything below runs as the `codeexec` account this creates, never as the runner user:
+      # the API is unprivileged, and the host-group tests read the session directory directly.
+      - name: Provision the runner
+        run: sudo env GITHUB_WORKSPACE="$GITHUB_WORKSPACE" .github/scripts/provision-host.sh
+
+      - name: Pull the sandbox images
+        run: |
+          sudo -u codeexec env \
+            HOME=/home/codeexec \
+            XDG_RUNTIME_DIR=/run/user/4100 \
+            IMAGE_PREFIX="$IMAGE_PREFIX" \
+            SHORT_SHA="${GITHUB_SHA::7}" \
+            GITHUB_TOKEN="$GITHUB_TOKEN" \
+            GH_ACTOR="$GH_ACTOR" \
+            /home/codeexec/CodeExecutorAPI/.github/scripts/pull-images.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+
+      - name: Run the acceptance suite
+        run: |
+          sudo -u codeexec env \
+            HOME=/home/codeexec \
+            XDG_RUNTIME_DIR=/run/user/4100 \
+            IMAGE_PREFIX="$IMAGE_PREFIX" \
+            /home/codeexec/CodeExecutorAPI/.github/scripts/run-suite.sh
+
+      - name: Upload the per-pass logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-logs
+          path: /tmp/pass-*.log
+          retention-days: 7
+          if-no-files-found: warn

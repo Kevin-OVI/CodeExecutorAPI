@@ -4,7 +4,7 @@ Code Executor API runs untrusted code inside hardened, ephemeral Podman containe
 
 Linux only: the sandbox depends on rootless Podman, and the per-session limits on XFS project quotas.
 
-[Requirements](#requirements) · [Sandbox images](#sandbox-images) · [Setup](#setup) · [Run API](#run-api) · [Configuration](#configuration) · [API](#api) · [Local Harness](#local-harness) · [Hardening](#hardening) · [Project Layout](#project-layout) · [Dependencies](#dependencies)
+[Requirements](#requirements) · [Sandbox images](#sandbox-images) · [Setup](#setup) · [Run API](#run-api) · [Configuration](#configuration) · [API](#api) · [Tests](#tests) · [Hardening](#hardening) · [Project Layout](#project-layout) · [Dependencies](#dependencies)
 
 ## Features
 
@@ -200,20 +200,21 @@ Notes on what counts as changed:
 
 Error statuses: `400` invalid input (bad language, invalid path), `404` missing session, `409` session lock timeout, `413` request/session limit, `503` unavailable capacity (for session creation: every session is busy or used within `SESSION_EVICTION_MIN_IDLE_SECONDS`, so none could be evicted), `500` unexpected error fallback (including a failure to apply the session's XFS quota, when `SESSION_QUOTA_MOUNTPOINT` is configured).
 
-## Local Harness
+## Tests
 
 ```bash
-python harness.py
-python harness.py --api-url http://127.0.0.1:40003
-python harness.py --list
-python harness.py --only results --skip-heavy
+python -m pytest
+python -m pytest --api-url http://127.0.0.1:40003
+python -m pytest --collect-only -q
+python -m pytest -m results --skip-heavy
+python -m pytest -k awkward_result_filenames --tb=long
 ```
 
-`harness.py` drives a running server over HTTP and asserts the behaviour this README documents. It has no dependencies beyond the ones the API already needs. Every check is an `assert`, so it refuses to run under `python -O`.
+`tests/` drives a running server over HTTP and asserts the behaviour this README documents. Nothing there imports the API: every test talks to the server as a client does, which is what lets it cover what only exists once podman, the bind mount and the XFS quota are real - a symlink escape, an OOM kill, a quota refusal. Install the development dependencies with `pip install -r requirements-dev.txt`, which is the API's own requirements plus `pytest` and `pytest-asyncio`.
 
-Checks are grouped, and `--list` prints the registry: each check's name, its group, whether it is heavy, and a one-line summary. `--only` and `--skip` take either a check name or a group name. A run executes every selected check even after one fails, prints a `PASS`/`FAIL`/`ERROR`/`SKIP` line for each, and ends with a summary, a non-zero exit code if anything failed, and the exact `--only` command to re-run just the failures. `-x` stops at the first failure instead; `--skip-heavy` drops the checks that stress the host (fork bombs, large allocations, multi-megabyte transfers).
+Each test is named for the behaviour it covers, so `--collect-only -q` lists the whole suite without a server, and `--markers` lists the groups with what each one needs. `-k` takes a test name, `-m` a group name. A run executes every selected test even after one fails, with pytest's summary and exit code; `-x` stops at the first failure, `--lf` re-runs just the ones that failed, and `--skip-heavy` drops the tests that stress the host (fork bombs, large allocations, multi-megabyte transfers).
 
-Each check is handed its own freshly created session and its own is deleted afterwards, so checks neither depend on nor disturb one another and any one of them can be run alone.
+Each test is handed its own freshly created session, and its own is deleted afterwards whatever the test did, so tests neither depend on nor disturb one another and any one of them can be run alone. A failing cleanup `DELETE` only warns - turning it into a failure would blame the wrong test.
 
 ### Always-on groups
 
@@ -226,15 +227,15 @@ Each check is handed its own freshly created session and its own is deleted afte
 | `errors` | The documented status codes for malformed `/execute` and `/sessions` requests, and that a rejected request leaves neither attachments nor session slots behind |
 | `network` | That the sandbox has the outbound access `CONTAINER_NETWORK` intends, that `internet_access=false` takes it away without breaking the run, and that executed code **cannot** reach the API that is running it |
 
-The `network` group needs outbound access from the container; skip it with `--skip network` where there is none. `internet_access_disabled` is the exception - it only asserts that the network is absent, so it runs anywhere on its own.
+The `network` group needs outbound access from the container; deselect it with `-m "not network"` where there is none. `test_internet_access_disabled` is the exception - it only asserts that the network is absent, so it runs anywhere on its own.
 
-> `api_unreachable_from_sandbox` is worth reading the failure message of. The sandbox has a routable path back to the host, so a server bound beyond loopback is reachable from the code it executes - which can then exhaust `MAX_SESSIONS` and start further executions of its own, sidestepping the per-container limits. It cannot read other callers' files: session ids are not discoverable from inside. `HOST` defaults to `127.0.0.1` so this passes out of the box; if you bind wider, isolate `CONTAINER_NETWORK` instead. See [Hardening](#hardening).
+> `test_api_unreachable_from_sandbox` is worth reading the failure message of. The sandbox has a routable path back to the host, so a server bound beyond loopback is reachable from the code it executes - which can then exhaust `MAX_SESSIONS` and start further executions of its own, sidestepping the per-container limits. It cannot read other callers' files: session ids are not discoverable from inside. `HOST` defaults to `127.0.0.1` so this passes out of the box; if you bind wider, isolate `CONTAINER_NETWORK` instead. See [Hardening](#hardening).
 
 ### Opt-in groups
 
-Each needs the server configured differently from production defaults, so each has its own flag and is skipped (loudly, with its requirement) otherwise. Start a second server with the tuned environment on its own port and point the harness at it. The value flags exist because nothing tells the harness what the server is configured to; if they disagree, the assertion messages say so.
+Each needs the server configured differently from production defaults, so each has its own flag and is skipped (loudly, with its requirement) otherwise. Start a second server with the tuned environment on its own port and point the suite at it. The value flags exist because nothing tells the suite what the server is configured to; if they disagree, the assertion messages say so.
 
-| Flag | Server configuration | Harness flags |
+| Flag | Server configuration | Value flags |
 |---|---|---|
 | `--check-timeout` | `EXECUTION_TIMEOUT=8` | `--execution-timeout 8` |
 | `--check-capacity` | `MAX_SESSIONS=4 MAX_CONCURRENT_EXECUTIONS=2 SESSION_EVICTION_MIN_IDLE_SECONDS=2` | `--max-sessions 4 --max-concurrent-executions 2 --eviction-min-idle 2` |
@@ -242,18 +243,19 @@ Each needs the server configured differently from production defaults, so each h
 | `--check-sweep` | `SESSION_INACTIVITY_TIMEOUT_SECONDS=5 SESSION_SWEEP_INTERVAL_SECONDS=2` | `--inactivity-timeout 5 --sweep-interval 2` |
 | `--check-fsize` | `CONTAINER_ULIMIT_FSIZE=1048576` | `--max-file-size 1048576` |
 | `--check-quota` | `SESSION_QUOTA_MOUNTPOINT` on an XFS `prjquota` mount | `--max-session-size` / `--max-session-entries` |
-| `--check-host` | none, but the harness must run on the API host | `--session-root <SESSION_ROOT_DIRECTORY>` |
+| `--check-host` | none, but the suite must run on the API host | `--session-root <SESSION_ROOT_DIRECTORY>` |
 
 ```bash
 EXECUTION_TIMEOUT=8 SESSION_LOCK_WAIT_TIMEOUT_SECONDS=2 python app.py --no-session-quota --port 40010
-python harness.py --api-url http://127.0.0.1:40010 --only timeout lock --execution-timeout 8 --lock-wait-timeout 2
+python -m pytest --api-url http://127.0.0.1:40010 -m "timeout or lock" \
+    --check-timeout --check-lock --execution-timeout 8 --lock-wait-timeout 2
 ```
 
-Naming a check or a group in `--only` enables its flag implicitly, so a single check can be run without also spelling out its gate. `--check-all` turns on every opt-in group, but no single server configuration satisfies all of them at once - `capacity` wants limits the other groups need headroom under, and `fsize` wants a per-file cap too small for `csharp` to build under - so it is for a purpose-built server, and it says so when used.
+`-k` and `-m` narrow what runs but never open a gate: an opt-in group runs only when its `--check-<group>` flag is passed, so a single one of its tests is `python -m pytest --check-quota -k project_id_reuse`. `--check-all` turns on every opt-in group, but no single server configuration satisfies all of them at once - `capacity` wants limits the other groups need headroom under, and `fsize` wants a per-file cap too small for `csharp` to build under - so it is for a purpose-built server, and it says so when used.
 
-`--check-capacity` in particular should be run on its own. It works by saturating `MAX_SESSIONS`, and every other check creates a session of its own.
+`--check-capacity` in particular should be run on its own. It works by saturating `MAX_SESSIONS`, and every other test creates a session of its own.
 
-`--check-host` shells out to `podman` and looks at `SESSION_ROOT_DIRECTORY` directly, because what it checks is not visible over HTTP: that no container outlives the request that started it, that throwaway sessions leave no directories behind, and that `DELETE` really removes a session's directory even when executed code left something awkward in it.
+The `host` group shells out to `podman` and looks at `SESSION_ROOT_DIRECTORY` directly, because what it covers is not visible over HTTP: that no container outlives the request that started it, that throwaway sessions leave no directories behind, and that `DELETE` really removes a session's directory even when executed code left something awkward in it.
 
 ### Running the quota checks on a development machine
 
@@ -270,7 +272,24 @@ chown "$SERVICE_USER" /var/lib/code_executor/sessions
 xfs_quota -x -c 'state' /var/lib/code_executor   # Project quota state: ON, Enforcement: ON
 ```
 
-Then start the server with `SESSION_ROOT_DIRECTORY=/var/lib/code_executor/sessions` and `SESSION_QUOTA_MOUNTPOINT=/var/lib/code_executor`, and run `python harness.py --check-quota`. The mount does not survive a reboot, which is the point - it is a test fixture, not the deployment recipe in [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota).
+Then start the server with `SESSION_ROOT_DIRECTORY=/var/lib/code_executor/sessions` and `SESSION_QUOTA_MOUNTPOINT=/var/lib/code_executor`, and run `python -m pytest --check-quota`. The mount does not survive a reboot, which is the point - it is a test fixture, not the deployment recipe in [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota).
+
+### Continuous integration
+
+`.github/workflows/tests.yml` runs the whole suite on every push, against a real deployment: `.github/scripts/provision-host.sh` builds one on the runner - rootless Podman under a dedicated `codeexec` account, an XFS `prjquota` loop mount for the sessions, the [sandbox images](#sandbox-images) pulled from GHCR. It follows the deployment above rather than a simplified one, because what it covers only exists once Podman, the bind mount and the project quota are real.
+
+No single server configuration satisfies every group - `capacity` wants limits the other groups need headroom under, and `fsize` wants a per-file cap too small for `csharp` to build under - so the suite runs as four passes (`.github/scripts/run-suite.sh`), each with its own API process, port and session root:
+
+| Pass | Groups | Server configuration | Suite flags |
+|---|---|---|---|
+| `main` | `core`, `languages`, `sandbox`, `results`, `errors`, `network`, `host`, `quota` | production defaults | `--check-host --check-quota` |
+| `tuned` | `timeout`, `lock`, `sweep` | `EXECUTION_TIMEOUT=8`, `SESSION_LOCK_WAIT_TIMEOUT_SECONDS=2`, `SESSION_INACTIVITY_TIMEOUT_SECONDS=5`, `SESSION_SWEEP_INTERVAL_SECONDS=2` | `--check-timeout --check-lock --check-sweep --execution-timeout 8 --lock-wait-timeout 2 --inactivity-timeout 5 --sweep-interval 2` |
+| `fsize` | `fsize` | `CONTAINER_ULIMIT_FSIZE=1048576` | `--check-fsize --max-file-size 1048576` |
+| `capacity` | `capacity` | `MAX_SESSIONS=4`, `MAX_CONCURRENT_EXECUTIONS=2`, `SESSION_EVICTION_MIN_IDLE_SECONDS=2` | `--check-capacity --max-sessions 4 --max-concurrent-executions 2 --eviction-min-idle 2` |
+
+`--check-all` is never used, and `--skip-heavy` never is either: the heavy tests only mean anything against a real deployment. A group added to `tests/conftest.py` fails the run until a pass claims it - `run-suite.sh` checks the four selections against `GROUPS` before starting a server.
+
+`.github/workflows/images.yml` builds and publishes the images to `ghcr.io/kevin-ovi/code-executor-<environment>` whenever `executor_images/` changes, tagged `latest` and `sha-<7>`; the workflow derives the owner from `github.repository_owner` and lowercases it, because OCI repository names have to be lowercase and a fork then publishes under its own account. The test job pulls the sha tag of its own commit, and falls back to `latest` with a warning when there is none - so a branch whose images were never built still runs, against whatever `main` last published. The packages are public, so pulling needs no credentials; the `GITHUB_TOKEN` the job passes anyway is what a private package would need.
 
 ## Hardening
 
@@ -316,18 +335,18 @@ Then point the API at it:
 export CONTAINER_NETWORK=code_executor_sandbox
 ```
 
-This blocks only the API's port. The images' tooling (`dnsutils` everywhere, `requests` and `yt-dlp` in the python image) keeps its outbound access, which the harness's `outbound_network` check asserts.
+This blocks only the API's port. The images' tooling (`dnsutils` everywhere, `requests` and `yt-dlp` in the python image) keeps its outbound access, which `test_outbound_network` asserts.
 
-Verify both with the harness - `api_unreachable_from_sandbox` probes the host aliases on the API's own port from inside a container:
+Verify both with the suite - `test_api_unreachable_from_sandbox` probes the host aliases on the API's own port from inside a container:
 
 ```bash
-python harness.py --only api_unreachable_from_sandbox outbound_network
+python -m pytest -k "api_unreachable_from_sandbox or outbound_network"
 ```
 
-**3. Ask for no network per execution.** The two controls above are deployment-wide. A caller that has no use for the network can close this path for its own runs instead, by sending `internet_access=false` on `/execute`: the container then starts with `--net=none` and never joins `CONTAINER_NETWORK` at all, so it has no route to the host, the API or any other session. It stays a request-level decision - the default is still `true` - so it complements controls 1 and 2 rather than replacing either. The harness's `internet_access_disabled` check asserts it, and needs no outbound access to do so:
+**3. Ask for no network per execution.** The two controls above are deployment-wide. A caller that has no use for the network can close this path for its own runs instead, by sending `internet_access=false` on `/execute`: the container then starts with `--net=none` and never joins `CONTAINER_NETWORK` at all, so it has no route to the host, the API or any other session. It stays a request-level decision - the default is still `true` - so it complements controls 1 and 2 rather than replacing either. `test_internet_access_disabled` asserts it, and needs no outbound access to do so:
 
 ```bash
-python harness.py --only internet_access_disabled
+python -m pytest -k internet_access_disabled
 ```
 
 ### A container escape lands on a subordinate uid
@@ -360,10 +379,10 @@ That message points at the wrong fix. iputils' `ping` opens an ICMP *datagram* s
 
 Note that `--security-opt=no-new-privileges` rules out the other obvious route as well: with `NO_NEW_PRIVS` set the kernel ignores file capabilities on `execve`, so `setcap cap_net_raw+ep /bin/ping` in `executor_images/base/Containerfile` would not work either.
 
-The `ping_without_net_raw` check asserts both halves - that `ping` works *and* that every capability set is still empty - because either one alone passes under the wrong fix:
+`test_ping_without_net_raw` asserts both halves - that `ping` works *and* that every capability set is still empty - because either one alone passes under the wrong fix:
 
 ```bash
-python harness.py --only ping_without_net_raw
+python -m pytest -k ping_without_net_raw
 ```
 
 Utilities that genuinely do stay unavailable under `--cap-drop=ALL`: `nmap`'s privileged scan types (`-sS`, `-sU`, `-O`, `--traceroute`; note that `--cap-add` would not help, as nmap gates those on `geteuid() == 0` rather than on capabilities - `-sT`, its non-root default, works), binding ports below 1024, `chown` to another uid, `mount`, `dmesg`, and raising ulimits. Everything else the images ship - `dig`, `netstat`, `arp`, `telnet`, `git`, `curl`, `wget`, the toolchains and the Python stack - is unaffected.
@@ -430,7 +449,7 @@ Both hard limits are verified after they are set, because `limit` can exit 0 wit
 ## Project Layout
 
 - `app.py` - CLI entrypoint and server startup
-- `harness.py` - acceptance harness: drives a running server over HTTP (see [Local Harness](#local-harness))
+- `tests/` - pytest acceptance suite: drives a running server over HTTP (see [Tests](#tests)); `tests/client.py` holds the HTTP helpers and `tests/conftest.py` the mirrored server limits, the opt-in gates and the fixtures
 - `code_executor_api/app_factory.py` - app wiring, startup, and cleanup hooks
 - `code_executor_api/config.py` - environment-backed constants
 - `code_executor_api/languages.py` - the supported languages: which image each runs in, and with which command
@@ -447,3 +466,5 @@ From `requirements.txt`:
 
 - `aiohttp`
 - `aiofiles`
+
+The suite adds `pytest` and `pytest-asyncio`, from `requirements-dev.txt`.
