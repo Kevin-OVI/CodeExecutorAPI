@@ -289,7 +289,7 @@ No single server configuration satisfies every group - `capacity` wants limits t
 
 `--check-all` is never used, and `--skip-heavy` never is either: the heavy tests only mean anything against a real deployment. A group added to `tests/conftest.py` fails the run until a pass claims it - `run-suite.sh` checks the four selections against `GROUPS` before starting a server.
 
-`.github/workflows/images.yml` builds and publishes the images to `ghcr.io/Kevin-OVI/code-executor-<environment>` whenever `executor_images/` changes, tagged `latest` and `sha-<7>`; the workflow itself derives the owner from `github.repository_owner`, so a fork publishes under its own account. The test job pulls the sha tag of its own commit, and falls back to `latest` with a warning when there is none - so a branch whose images were never built still runs, against whatever `main` last published. The packages are public, so pulling needs no credentials; the `GITHUB_TOKEN` the job passes anyway is what a private package would need.
+`.github/workflows/images.yml` builds and publishes the images to `ghcr.io/kevin-ovi/code-executor-<environment>` whenever `executor_images/` changes, tagged `latest` and `sha-<7>`; the workflow derives the owner from `github.repository_owner` and lowercases it, because OCI repository names have to be lowercase and a fork then publishes under its own account. The test job pulls the sha tag of its own commit, and falls back to `latest` with a warning when there is none - so a branch whose images were never built still runs, against whatever `main` last published. The packages are public, so pulling needs no credentials; the `GITHUB_TOKEN` the job passes anyway is what a private package would need.
 
 ## Hardening
 
