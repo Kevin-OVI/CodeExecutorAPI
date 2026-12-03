@@ -24,11 +24,6 @@ permissions:
   contents: read
   packages: write
 
-env:
-  # build.sh tags `<prefix>-<environment>` and the API runs exactly that name with --pull=never, so
-  # the registry path is part of the prefix rather than something a later step retags.
-  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/code-executor
-
 jobs:
   build:
     name: Build and publish
@@ -36,6 +31,17 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      # build.sh tags `<prefix>-<environment>` and the API runs exactly that name with --pull=never,
+      # so the registry path is part of the prefix rather than something a later step retags.
+      #
+      # Lowercased because OCI repository names have to be, and `github.repository_owner` is not
+      # guaranteed to be: this repository's is "Kevin-OVI", which podman rejects outright. Derived
+      # from the owner rather than written out so a fork publishes under its own account.
+      - name: Set the image prefix
+        run: echo "IMAGE_PREFIX=ghcr.io/${OWNER,,}/code-executor" >> "$GITHUB_ENV"
+        env:
+          OWNER: ${{ github.repository_owner }}
 
       - name: Free disk space
         run: |
