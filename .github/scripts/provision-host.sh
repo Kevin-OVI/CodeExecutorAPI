@@ -136,7 +136,8 @@ chown "${SERVICE_USER}:${SERVICE_USER}" "$SESSION_MOUNT"
 chmod 0700 "$SESSION_MOUNT"
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "${SESSION_MOUNT}/sessions"
 # Without this, every session creation fails with a 500.
-quota_state=$(xfs_quota -x -c 'state' "$SESSION_MOUNT")
+quota_state=$(xfs_quota -x -c 'state' "$SESSION_MOUNT") || \
+    die "xfs_quota -x -c state failed for $SESSION_MOUNT"
 printf '%s\n' "$quota_state"
 printf '%s\n' "$quota_state" | awk '
     /^Project quota state/ { project = 1 }
@@ -159,12 +160,29 @@ runuser -u "$SERVICE_USER" -- env HOME="$SERVICE_HOME" "${REPO_DIR}/.venv/bin/py
 
 log "Checking the Podman setup"
 runtime_dir=/run/user/${SERVICE_UID}
+# The account's own commands run from a clean environment. The step inherits the runner's HOME and
+# XDG_* paths, all of them pointing into /home/runner, which this account cannot traverse - and
+# podman resolves its rootless config and storage from them, so it fails with
+# "stat /home/runner/.config/containers/storage.conf: permission denied" rather than a missing file.
 as_service() {
-    runuser -u "$SERVICE_USER" -- env HOME="$SERVICE_HOME" XDG_RUNTIME_DIR="$runtime_dir" "$@"
+    runuser -u "$SERVICE_USER" -- env -i \
+        HOME="$SERVICE_HOME" \
+        USER="$SERVICE_USER" \
+        LOGNAME="$SERVICE_USER" \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        XDG_RUNTIME_DIR="$runtime_dir" \
+        "$@"
 }
-rootless=$(as_service podman info --format '{{.Host.Security.Rootless}}')
+if ! rootless=$(as_service podman info --format '{{.Host.Security.Rootless}}'); then
+    # Dumped before dying: under `set -e` a failing substitution would otherwise end the script
+    # with nothing but an exit code. The expansions belong to the shell run as the service account.
+    # shellcheck disable=SC2016
+    as_service sh -c 'id; echo "HOME=$HOME XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-unset} XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"; ls -ld "$HOME" "$HOME/.config" 2>&1; podman info' >&2 || true
+    die "podman info failed for $SERVICE_USER"
+fi
 [ "$rootless" = "true" ] || die \
     "podman is not running rootless for $SERVICE_USER ($rootless); without a user namespace executed code would run as a real host uid"
+printf 'podman reports rootless=%s for %s\n' "$rootless" "$SERVICE_USER"
 
 controllers_file="/sys/fs/cgroup/user.slice/user-${SERVICE_UID}.slice/cgroup.controllers"
 [ -r "$controllers_file" ] || die "$controllers_file is missing, so user@${SERVICE_UID}.service is not running"

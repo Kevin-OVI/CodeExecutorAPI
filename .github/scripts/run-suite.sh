@@ -27,6 +27,11 @@ STARTUP_TIMEOUT=60
 
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export HOME=${HOME:-/home/$(id -un)}
+# Podman resolves its rootless config and storage from HOME and the XDG_* paths, and the runner's
+# point into /home/runner, which this account cannot traverse: the failure reads "stat
+# /home/runner/.config/containers/storage.conf: permission denied". The two above are the only ones
+# wanted; the rest are the runner's, not this account's.
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
 
 PASSES=(main tuned fsize capacity)
 
