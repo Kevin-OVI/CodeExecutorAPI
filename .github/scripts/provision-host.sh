@@ -81,8 +81,11 @@ fi
 grep -q "^${SERVICE_USER}:" /etc/subuid || usermod --add-subuids 100000-165535 "$SERVICE_USER"
 grep -q "^${SERVICE_USER}:" /etc/subgid || usermod --add-subgids 100000-165535 "$SERVICE_USER"
 for file in /etc/subuid /etc/subgid; do
-    entry=$(grep "^${SERVICE_USER}:" "$file") || die "no $SERVICE_USER entry in $file"
-    read -r _ range_start range_count <<<"$entry"
+    entry=$(grep -m1 "^${SERVICE_USER}:" "$file") || die "no $SERVICE_USER entry in $file"
+    # The line is `name:start:count`, so it only splits into three fields with IFS=:.
+    IFS=: read -r _ range_start range_count <<<"$entry"
+    [ -n "$range_start" ] && [ -n "$range_count" ] || die \
+        "could not parse the $file entry for $SERVICE_USER: '$entry'"
     [ $((range_start + range_count)) -gt "$CONTAINER_USER_ID" ] || die \
         "the $file range ${range_start}-$((range_start + range_count - 1)) does not reach CONTAINER_USER_ID ($CONTAINER_USER_ID)"
 done
