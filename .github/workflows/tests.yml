@@ -52,7 +52,7 @@ jobs:
             SHORT_SHA="${GITHUB_SHA::7}" \
             GITHUB_TOKEN="$GITHUB_TOKEN" \
             GH_ACTOR="$GH_ACTOR" \
-            /home/codeexec/CodeExecutorAPI/.github/scripts/pull-images.sh
+            /home/codeexec/CodeExecutorAPI/executor_images/pull.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}

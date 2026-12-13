@@ -87,7 +87,7 @@ CONTAINER_ULIMIT_FSIZE = _read_int_env("CONTAINER_ULIMIT_FSIZE", 256 * 1024 * 10
 CONTAINER_RELATIVE_NICENESS = _read_int_env("CONTAINER_RELATIVE_NICENESS", 5)
 CONTAINER_TMPFS_SIZE = _read_str_env("CONTAINER_TMPFS_SIZE", "64m")
 CONTAINER_NETWORK = _read_str_env("CONTAINER_NETWORK", "bridge")  # podman network for executed code; point it at a dedicated network firewalled off the API's own port to keep outbound access while denying the sandbox a route back to the API (see "Hardening" in the README)
-PODMAN_IMAGE_PREFIX = _read_str_env("PODMAN_IMAGE_PREFIX", "code_executor")  # each language runs in f"{prefix}-{image}" (see languages.py); must match the prefix executor_images/build.sh tagged with
+PODMAN_IMAGE_PREFIX = _read_str_env("PODMAN_IMAGE_PREFIX", "ghcr.io/kevin-ovi/code-executor")  # each language runs in f"{prefix}-{image}" (see languages.py); the default is what .github/workflows/images.yml publishes for this repository (ghcr.io/<repository_owner lowercased>/code-executor) - a fork overrides it with its own owner; must match the prefix executor_images/pull.sh pulled or build.sh tagged with
 PODMAN_CHECK_TIMEOUT_SECONDS = _read_int_env("PODMAN_CHECK_TIMEOUT_SECONDS", 5, min_value=1)
 
 SESSION_INACTIVITY_TIMEOUT_SECONDS = _read_int_env("SESSION_INACTIVITY_TIMEOUT_SECONDS", 7200, min_value=1)

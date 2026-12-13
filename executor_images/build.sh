@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Build the sandbox images in parallel. Run it as the user that runs the API, with the same
-# PODMAN_IMAGE_PREFIX, so the images land in that user's rootless storage under the names the API
-# looks for.
+# Build the sandbox images in parallel, instead of pulling the published ones with pull.sh. Run it
+# as the user that runs the API, with the same PODMAN_IMAGE_PREFIX, so the images land in that
+# user's rootless storage under the names the API looks for. The primary way to get the images is
+# pull.sh, which fetches what .github/workflows/images.yml publishes to ghcr.io; build here only
+# when there is nothing to pull - a fork, an offline host, or Containerfile changes not pushed yet.
 #
 # Usage: executor_images/build.sh [environment...]
 #
@@ -12,7 +14,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-prefix="${PODMAN_IMAGE_PREFIX:-code_executor}"
+# What images.yml publishes for this repository; pull.sh defaults to the same, and the API's
+# PODMAN_IMAGE_PREFIX default does too, so all three agree without any configuration.
+prefix="${PODMAN_IMAGE_PREFIX:-ghcr.io/kevin-ovi/code-executor}"
 python_image="docker.io/library/python:3.15.2-trixie"
 
 # Every image the API runs, by the suffix `code_executor_api/languages.py` gives it. `bash` is

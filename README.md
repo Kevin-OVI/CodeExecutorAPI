@@ -19,12 +19,16 @@ Linux only: the sandbox depends on rootless Podman, and the per-session limits o
 
 - Python 3.12+
 - Podman (the `podman` CLI must be on the API process's `PATH`)
-- The [sandbox images](#sandbox-images) must be built before starting the API, **as the user that runs the API** - `executor_images/build.sh` builds every image in parallel
+- The [sandbox images](#sandbox-images) must be in **the rootless storage of the user that runs the API** before starting the API. The primary way to get them is to pull the images CI publishes to GHCR:
+  ```bash
+  executor_images/pull.sh            # every environment, :latest from ghcr.io/kevin-ovi/code-executor
+  ```
+  Build them locally instead only when there is nothing to pull (a fork, an offline host, Containerfile changes not pushed yet) - `executor_images/build.sh` builds every image in parallel
   ```bash
   executor_images/build.sh            # every environment
   executor_images/build.sh rust gcc   # only these (the base images are always rebuilt, which is a cache hit if unchanged)
   ```
-  The API runs with `--pull=never`, so an image that was never built fails its executions straight away instead of sending Podman to look for the name in a registry.
+  Both scripts default to the prefix `ghcr.io/kevin-ovi/code-executor`, which is also the API's default `PODMAN_IMAGE_PREFIX`, so the three agree with no configuration; a fork overrides them all together. The API runs with `--pull=never`, so an image that was never pulled or built fails its executions straight away instead of sending Podman to look for the name in a registry.
 
 The API shells out to `podman run` as the user running the service, so that user needs a working Podman setup, and the API requires that setup to be **rootless** (with lingering enabled if the service is not started from a login session). Rootful Podman is not supported: `podman unshare`, which runs the file helper below, refuses to run as root, so a rootful deployment fails at startup - and without a user namespace, container uid `4000` would be the real host uid `4000`. Notes:
 
@@ -47,7 +51,9 @@ Each environment has its own image, so a language only ever runs next to its own
 | `dotnet` | `dotnet/` on `<prefix>-base` | .NET SDK 10 | csharp |
 | `rust` | `rust/` on `<prefix>-base` | the minimal rustup profile, plus `gcc` as rustc's linker | rust |
 
-`<prefix>-base` is `base/` on `debian:trixie`: the shared setup with nothing else, which no language runs in directly. The shared setup itself - the utilities (`curl`, `git`, `ping`, `dig`, `nmap`, ...) and the pinned `appuser` - lives only in `base/Containerfile`, which `build.sh` builds twice with a different `FROM_IMAGE`. Every other image takes its parent as the `BASE_IMAGE` build argument. Adding a language to an existing environment only takes an entry in `languages.py`; a new environment also needs a directory under `executor_images/` and an entry in `build.sh`'s `environments` list.
+`<prefix>-base` is `base/` on `debian:trixie`: the shared setup with nothing else, which no language runs in directly. The shared setup itself - the utilities (`curl`, `git`, `ping`, `dig`, `nmap`, ...) and the pinned `appuser` - lives only in `base/Containerfile`, which `build.sh` builds twice with a different `FROM_IMAGE`. Every other image takes its parent as the `BASE_IMAGE` build argument. Adding a language to an existing environment only takes an entry in `languages.py`; a new environment also needs a directory under `executor_images/` and an entry in the `environments` list of both `build.sh` and `pull.sh`.
+
+`.github/workflows/images.yml` publishes every image above to `ghcr.io/kevin-ovi/code-executor-<environment>`, tagged `latest` and `sha-<7>`, whenever `executor_images/` changes; `executor_images/pull.sh` pulls them back from there into the API account's storage, which is how a host gets its images without building them.
 
 ## Setup
 
@@ -102,7 +108,7 @@ Read from the environment at import (see `code_executor_api/config.py`). A malfo
 | `CONTAINER_RELATIVE_NICENESS` | `5` | Added to the API process's own niceness |
 | `CONTAINER_TMPFS_SIZE` | `64m` | Size of the container's `/tmp` |
 | `CONTAINER_NETWORK` | `bridge` | Podman network for executed code, i.e. what `/execute` selects when `internet_access` is `true` or omitted. The default reaches the host - see [Hardening](#hardening). Must be one that gets its own namespace: `host` makes `podman run` fail outright, because the container is also given `--sysctl net.ipv4.ping_group_range` (see [`ping` needs no capability](#ping-needs-no-capability)) |
-| `PODMAN_IMAGE_PREFIX` | `code_executor` | Each language runs in `<prefix>-<environment>` (see [Sandbox images](#sandbox-images)); must match the prefix `executor_images/build.sh` was run with |
+| `PODMAN_IMAGE_PREFIX` | `ghcr.io/kevin-ovi/code-executor` | Each language runs in `<prefix>-<environment>` (see [Sandbox images](#sandbox-images)); must match the prefix `executor_images/pull.sh` pulled or `build.sh` tagged with. The default is what `images.yml` publishes for this repository; a fork sets its own owner |
 | `PODMAN_CHECK_TIMEOUT_SECONDS` | `5` | |
 | `SESSION_INACTIVITY_TIMEOUT_SECONDS` | `7200` | Seconds before an idle session is deleted |
 | `SESSION_SWEEP_INTERVAL_SECONDS` | `60` | Seconds between expiry sweeps |
@@ -112,7 +118,7 @@ Read from the environment at import (see `code_executor_api/config.py`). A malfo
 | `SESSION_QUOTA_MOUNTPOINT` | unset | XFS mount point containing `SESSION_ROOT_DIRECTORY`. Unset leaves both session limits unenforced, which the server refuses to start under without `--no-session-quota` - see [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota) |
 | `SESSION_QUOTA_COMMAND` | `xfs_quota` | argv prefix for `xfs_quota`, split like a shell command line but exec'd directly. Set it to `sudo -n /usr/sbin/xfs_quota` to delegate `CAP_SYS_ADMIN` to that one command - see [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota) |
 
-Running a second (e.g. test) deployment means pointing a separate process at a separate `PORT`/`PODMAN_IMAGE_PREFIX` via its own environment, with the images built under that prefix (`PODMAN_IMAGE_PREFIX=code_executor_test executor_images/build.sh`).
+Running a second (e.g. test) deployment on the same host means pointing a separate process at a separate `PORT` via its own environment - the pulled images are shared, since they live in the service account's storage under the one prefix. A separate `PODMAN_IMAGE_PREFIX` only makes sense with separately tagged images (`PODMAN_IMAGE_PREFIX=code_executor_test executor_images/build.sh`, or `podman tag` the pulled ones).
 
 ## API
 
@@ -289,7 +295,7 @@ No single server configuration satisfies every group - `capacity` wants limits t
 
 `--check-all` is never used, and `--skip-heavy` never is either: the heavy tests only mean anything against a real deployment. A group added to `tests/conftest.py` fails the run until a pass claims it - `run-suite.sh` checks the four selections against `GROUPS` before starting a server.
 
-`.github/workflows/images.yml` builds and publishes the images to `ghcr.io/kevin-ovi/code-executor-<environment>` whenever `executor_images/` changes, tagged `latest` and `sha-<7>`; the workflow derives the owner from `github.repository_owner` and lowercases it, because OCI repository names have to be lowercase and a fork then publishes under its own account. The test job pulls the sha tag of its own commit, and falls back to `latest` with a warning when there is none - so a branch whose images were never built still runs, against whatever `main` last published. The packages are public, so pulling needs no credentials; the `GITHUB_TOKEN` the job passes anyway is what a private package would need.
+`.github/workflows/images.yml` builds and publishes the images to `ghcr.io/kevin-ovi/code-executor-<environment>` whenever `executor_images/` changes, tagged `latest` and `sha-<7>`; the workflow derives the owner from `github.repository_owner` and lowercases it, because OCI repository names have to be lowercase and a fork then publishes under its own account. The test job gets them into the service account's storage with `executor_images/pull.sh` - the same script an API host runs - passing the sha tag of its own commit, and falls back to `latest` with a warning when there is none - so a branch whose images were never built still runs, against whatever `main` last published. The packages are public, so pulling needs no credentials; the `GITHUB_TOKEN` the job passes anyway is what a private package would need.
 
 ## Hardening
 
@@ -458,7 +464,7 @@ Both hard limits are verified after they are set, because `limit` can exit 0 wit
 - `code_executor_api/sessions.py` - `Session`/`SessionManager`: locking, creation/deletion, expiry sweep, and (when `SESSION_QUOTA_MOUNTPOINT` is set) per-session XFS project quota setup
 - `code_executor_api/executor/podman_executor.py` - Podman container invocation and file-diffing
 - `code_executor_api/routes/` - `/sessions`, `/sessions/{id}/files/{path}`, `/execute` (and `/sessions/{id}/execute`), `/health` handlers
-- `executor_images/` - one directory per sandbox image, each with its `Containerfile` and, for the compiled languages, the `executors/*.sh` scripts that compile and run them; `build.sh` builds them all (see [Sandbox images](#sandbox-images))
+- `executor_images/` - one directory per sandbox image, each with its `Containerfile` and, for the compiled languages, the `executors/*.sh` scripts that compile and run them; `pull.sh` pulls the published images from GHCR (the primary way to get them) and `build.sh` builds them all locally (see [Sandbox images](#sandbox-images))
 
 ## Dependencies
 

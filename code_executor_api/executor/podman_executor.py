@@ -183,7 +183,8 @@ class ExecutionEnvironment:
             current_niceness = os.nice(0)
             process = await asyncio.create_subprocess_exec(
                 "podman", "run",
-                # The images only ever exist locally, built by executor_images/build.sh. Without
+                # The images only ever exist locally, pulled from ghcr.io by
+                # executor_images/pull.sh or built by executor_images/build.sh. Without
                 # this, a missing one makes podman go looking for its short name in a registry,
                 # which at best burns the timeout and at worst runs whatever it finds there.
                 "--pull=never",

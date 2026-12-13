@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 
 class LanguageRuntime(NamedTuple):
-    image: str  # environment suffix: the language runs in f"{PODMAN_IMAGE_PREFIX}-{image}", as tagged by executor_images/build.sh
+    image: str  # environment suffix: the language runs in f"{PODMAN_IMAGE_PREFIX}-{image}", as pulled by executor_images/pull.sh or tagged by executor_images/build.sh
     command: tuple[str, ...]  # argv the code is appended to as a single final argument
 
 

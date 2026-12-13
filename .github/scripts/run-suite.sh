@@ -110,7 +110,7 @@ check_images() {
     local environment
     for environment in "${ENVIRONMENTS[@]}"; do
         podman image exists "${IMAGE_PREFIX}-${environment}:latest" || die \
-            "${IMAGE_PREFIX}-${environment}:latest is missing - pull-images.sh has to run first"
+            "${IMAGE_PREFIX}-${environment}:latest is missing - executor_images/pull.sh has to run first"
     done
     printf 'all %s images are present\n' "${#ENVIRONMENTS[@]}"
 }
