@@ -1,3 +1,4 @@
+import enum
 import json
 import posixpath
 
@@ -63,3 +64,27 @@ def parse_internet_access(value: str | None) -> bool:
     if value == "false":
         return False
     raise ValidationError("'internet_access' must be 'true' or 'false'")
+
+
+class FileOutputMode(enum.StrEnum):
+    """What the execute response carries for the files of the session's output directory."""
+
+    NONE = "none"
+    FILENAMES = "filenames"
+    FULL = "full"
+
+
+def parse_output_files_mode(value: str | None) -> FileOutputMode:
+    """Turn the optional `output_files_mode` field into what the response carries of the run's files.
+
+    Absent means the historical behaviour - names and content - so an existing client that
+    has never heard of the field keeps the response it always got. Anything but the three
+    literals is refused rather than guessed at: a client asking for names only must not
+    silently pay for the content anyway.
+    """
+    if value is None:
+        return FileOutputMode.FULL
+    try:
+        return FileOutputMode(value)
+    except ValueError:
+        raise ValidationError("'output_files_mode' must be 'none', 'filenames' or 'full'") from None

@@ -46,6 +46,8 @@ async def test_execute_field_validation(client: aiohttp.ClientSession, api_url: 
     cases.append(("a missing code field", form(language="python")))
     cases.append(("an internet_access value that is not a boolean",
                   form(language="python", code="print(1)", internet_access="maybe")))
+    cases.append(("an output_files_mode value that is not one of none/filenames/full",
+                  form(language="python", code="print(1)", output_files_mode="contents")))
     cases.append(("a NUL byte in code", form(language="python", code="print('a\x00b')")))
 
     failures = []

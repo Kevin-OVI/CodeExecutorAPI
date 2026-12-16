@@ -41,6 +41,7 @@ async def execute(
         session_id: str | None = None,
         attachments: dict[str, bytes] | None = None,
         internet_access: bool | None = None,
+        output_files_mode: str | None = None,
         expected_status: int = 200,
 ) -> dict | None:
     form = aiohttp.FormData(default_to_multipart=True)
@@ -50,6 +51,8 @@ async def execute(
     # and every other test should exercise exactly that.
     if internet_access is not None:
         form.add_field("internet_access", "true" if internet_access else "false")
+    if output_files_mode is not None:
+        form.add_field("output_files_mode", output_files_mode)
     for filename, content in (attachments or {}).items():
         form.add_field("attachments", content, filename=filename, content_type="application/octet-stream")
 

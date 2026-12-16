@@ -17,7 +17,14 @@ from ..sessions import (
     SessionNotFound,
     SessionResourceLimitReached,
 )
-from ..validation import ValidationError, parse_internet_access, validate_code, validate_language
+from ..validation import (
+    FileOutputMode,
+    ValidationError,
+    parse_internet_access,
+    parse_output_files_mode,
+    validate_code,
+    validate_language,
+)
 
 __all__ = ("handle_execute",)
 LOGGER = logging.getLogger(__name__)
@@ -50,6 +57,7 @@ async def handle_execute(request: web.Request) -> web.Response:
             language: str | None = None
             code: str | None = None
             internet_access: str | None = None
+            output_files_mode: str | None = None
             staged: list[tuple[str, str]] = []
 
             try:
@@ -73,6 +81,16 @@ async def handle_execute(request: web.Request) -> web.Response:
                                 # As with `language`: the longest valid value is "false", so an
                                 # over-long one is an invalid value, not a request-size problem.
                                 raise ValidationError("'internet_access' must be 'true' or 'false'") from None
+                        elif part.name == "output_files_mode":
+                            try:
+                                output_files_mode = (await _read_text_part(part, 64)).strip()
+                            except web.HTTPRequestEntityTooLarge:
+                                # As with `internet_access`: the longest valid value is
+                                # "filenames", so an over-long one is an invalid value, not a
+                                # request-size problem.
+                                raise ValidationError(
+                                    "'output_files_mode' must be 'none', 'filenames' or 'full'"
+                                ) from None
                         elif part.name == "attachments":
                             if part.filename is None:
                                 return web.json_response({"error": "attachments parts must be files"}, status=400)
@@ -94,6 +112,7 @@ async def handle_execute(request: web.Request) -> web.Response:
                 validate_language(language)
                 validate_code(code)
                 allow_network = parse_internet_access(internet_access)
+                file_output_mode = parse_output_files_mode(output_files_mode)
                 assert language is not None and code is not None
 
                 # Each entry leaves the list before its commit, which deals with the staged file
@@ -113,50 +132,55 @@ async def handle_execute(request: web.Request) -> web.Response:
             async with session_manager.execution_slot():
                 result = await run_code_async(session, language, code, internet_access=allow_network)
 
-                # Split the run's output files into what this response carries and what it
-                # only names. Everything is opened up front because the JSON part comes first
-                # and has to already know the final omitted list, so a file that turns out to
-                # be unreadable has to be discovered before that part is written.
-                #
-                # `output_files` is sorted, so the cut is deterministic and `omitted_files`
-                # comes out sorted too. An unreadable file does not consume an attachment
-                # slot, so a full response still carries MAX_RESULT_ATTACHMENTS files.
+                result_json = {
+                    "output": result.execution_result.output,
+                    "return_code": result.execution_result.return_code,
+                    "execution_time": result.execution_result.execution_time,
+                    "timed_out": result.execution_result.timed_out,
+                }
                 payloads = []
-                omitted_files = []
-                try:
-                    for name in result.output_files:
-                        if len(payloads) >= MAX_RESULT_ATTACHMENTS:
-                            omitted_files.append(name)
-                            continue
-                        try:
-                            payloads.append(await session.read_file(
-                                f"{OUTPUT_DIRECTORY}/{name}", field_name="attachments", disposition_name=name,
-                            ))
-                        except (OSError, UnicodeError) as exc:
-                            # EIO is the file helper failing, not this file: a 500, not an
-                            # attachment quietly reported as omitted.
-                            if isinstance(exc, OSError) and exc.errno == errno.EIO:
-                                raise
-                            LOGGER.warning("Omitting unreadable result attachment %s", name)
-                            omitted_files.append(name)
-                except BaseException:
-                    # Each payload owns an open file; close them now rather than leave them to
-                    # the garbage collector. `close()` schedules the file's closing without
-                    # waiting on it, so it is safe here even during a cancellation.
-                    for payload in payloads:
-                        await payload.close()
-                    raise
+                if file_output_mode is FileOutputMode.FULL:
+                    # Split the run's output files into what this response carries and what it
+                    # only names. Everything is opened up front because the JSON part comes first
+                    # and has to already know the final omitted list, so a file that turns out to
+                    # be unreadable has to be discovered before that part is written.
+                    #
+                    # `output_files` is sorted, so the cut is deterministic and `omitted_files`
+                    # comes out sorted too. An unreadable file does not consume an attachment
+                    # slot, so a full response still carries MAX_RESULT_ATTACHMENTS files.
+                    omitted_files = []
+                    try:
+                        for name in result.output_files:
+                            if len(payloads) >= MAX_RESULT_ATTACHMENTS:
+                                omitted_files.append(name)
+                                continue
+                            try:
+                                payloads.append(await session.read_file(
+                                    f"{OUTPUT_DIRECTORY}/{name}", field_name="attachments", disposition_name=name,
+                                ))
+                            except (OSError, UnicodeError) as exc:
+                                # EIO is the file helper failing, not this file: a 500, not an
+                                # attachment quietly reported as omitted.
+                                if isinstance(exc, OSError) and exc.errno == errno.EIO:
+                                    raise
+                                LOGGER.warning("Omitting unreadable result attachment %s", name)
+                                omitted_files.append(name)
+                    except BaseException:
+                        # Each payload owns an open file; close them now rather than leave them to
+                        # the garbage collector. `close()` schedules the file's closing without
+                        # waiting on it, so it is safe here even during a cancellation.
+                        for payload in payloads:
+                            await payload.close()
+                        raise
+                    result_json["omitted_files"] = omitted_files
+                elif file_output_mode is FileOutputMode.FILENAMES:
+                    # The names cost nothing to collect - the run already listed the output
+                    # directory - so they all travel uncapped, and the files themselves stay
+                    # unopened.
+                    result_json["output_files"] = result.output_files
 
                 with MultipartWriter("mixed") as mpwriter:
-                    result_payload = mpwriter.append_json(
-                        {
-                            "output": result.execution_result.output,
-                            "return_code": result.execution_result.return_code,
-                            "execution_time": result.execution_result.execution_time,
-                            "timed_out": result.execution_result.timed_out,
-                            "omitted_files": omitted_files,
-                        },
-                    )
+                    result_payload = mpwriter.append_json(result_json)
                     result_payload.set_content_disposition("inline", name="result")
                     for payload in payloads:
                         mpwriter.append_payload(payload)

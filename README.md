@@ -12,7 +12,7 @@ Linux only: the sandbox depends on rootless Podman, and the per-session limits o
 - Sandboxed execution via `podman run` with CPU/memory/pid/ulimit caps and a hard wall-clock timeout
 - Supports python, bash, javascript, typescript, c, c++, java, c#, rust
 - Sessions persist a working directory across executions, guarded by a per-session lock; idle sessions expire automatically
-- `execute` returns the files of the session's output directory as multipart attachments, capped at `MAX_RESULT_ATTACHMENTS` with the remainder named in `omitted_files`
+- `execute` returns the files of the session's output directory as multipart attachments, capped at `MAX_RESULT_ATTACHMENTS` with the remainder named in `omitted_files`; each request picks how much it wants back through the `output_files_mode` field (`none`, `filenames` or `full`)
 - Per-session byte *and* inode limits enforced by the kernel via XFS project quotas, so runaway file creation fails inside the sandbox rather than breaking the API
 
 ## Requirements
@@ -98,7 +98,7 @@ Read from the environment at import (see `code_executor_api/config.py`). A malfo
 | `MAX_CODE_LENGTH` | `65536` | Bytes; must stay under the kernel's `MAX_ARG_STRLEN` (128 KiB), since code is passed as one `podman run` argv entry |
 | `MAX_SESSION_SIZE` | `104857600` | Bytes per session, enforced only by the XFS quota - see [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota) |
 | `MAX_SESSION_ENTRIES` | `32768` | Inodes per session (files, directories and symlinks alike), enforced the same way. Keep it well clear of what a real workload installs - a scientific Python stack is roughly 15000 |
-| `MAX_RESULT_ATTACHMENTS` | `256` | Files returned as `/execute` parts; the rest are named in `omitted_files`, and execution is never failed over it |
+| `MAX_RESULT_ATTACHMENTS` | `256` | Files returned as `/execute` parts when `output_files_mode` is `full`; the rest are named in `omitted_files`, and execution is never failed over it |
 | `MAX_SESSIONS` | `64` | Once reached, creating a session evicts the least-recently-used idle one - see `SESSION_EVICTION_MIN_IDLE_SECONDS` |
 | `MAX_CONCURRENT_EXECUTIONS` | `4` | |
 | `CONTAINER_PIDS_LIMIT` | `128` | |
@@ -180,6 +180,7 @@ curl -X DELETE http://127.0.0.1:40003/sessions/{session_id}/files/some/path.txt
   - both resolve relative paths and module specifiers against the session directory, so code can read and import files already in the session
 - `code` (text field)
 - `attachments` (optional file parts, filename = sub_path) - created/overwritten in the session before execution
+- `output_files_mode` (optional text field, `none`, `filenames` or `full`, default `full`) - selects what the response carries of the output directory's regular files. `full` - the default when the field is absent, so a client that has never heard of the field keeps the response it always got - sends them as attachments; `filenames` names them all in the result JSON's `output_files` key and sends no file parts; `none` sends neither. The files stay in the session whatever the mode, reachable through the files API. Anything other than the three literals is a `400`
 - `internet_access` (optional text field, `true` or `false`, default `true`) - `false` runs the container with `--net=none`, so executed code gets a loopback interface and nothing else: it cannot resolve names, reach the internet, or route back to the host, the API or the other sessions sharing `CONTAINER_NETWORK`. Worth asking for when the code has no use for the network. Anything other than `true`/`false` is a `400`
 
 Response is `multipart/mixed`: the first part is `application/json` -
@@ -192,6 +193,7 @@ Response is `multipart/mixed`: the first part is `application/json` -
 
 Notes on what gets returned:
 
+- What the response carries of these files is the request's `output_files_mode` choice: `full` (the default) is the attachment behaviour described here; `filenames` replaces the parts with an `output_files` key in the JSON result, naming every regular file in the output directory - uncapped by `MAX_RESULT_ATTACHMENTS`, which bounds content bytes rather than names - including ones that are not valid UTF-8, since JSON round-trips the surrogate-escaped names exactly; `none` returns neither parts nor names. `omitted_files` belongs to `full` alone: in the other two modes nothing is opened, so nothing can be omitted, and the key is absent from the JSON result.
 - The output directory is `output` - `/app/output` inside the container, since the session directory is mounted at `/app` and is the code's working directory. The API creates it before every execution, owned by the user the code runs as, so the code can write results into it without creating anything.
 - Everything in it comes back every time: there is no change detection, so a file a previous run (or a `PUT`) left in `output` is returned again on each execution. Deleted files are simply absent from the next response.
 - Only regular files directly in `output` are returned. Subdirectories - and their contents - are excluded, as are symlinks and other non-regular entries, which the listing reports and never follows.
@@ -231,7 +233,7 @@ Each test is handed its own freshly created session, and its own is deleted afte
 | `core` | Session and file lifecycle, `PUT`/`GET`/`DELETE` including nested parents, directories, symlinks and zero-byte bodies, directory listings, sub_path containment, that an interrupted `PUT` leaves the original file intact with no staging debris, and that files cross the two owners both ways: executed code can append to an upload, and the API attaches, lists, reads and deletes a `0600` file code made in a `0700` directory |
 | `languages` | All nine languages: module styles for `javascript`, type syntax for `typescript` (and that it is CommonJS, so top-level `await` fails), and for each compiled language a hello world, a compile error with diagnostics, and the requirement that nothing is left in the session directory |
 | `sandbox` | Read-only root filesystem, symlink containment, that the container uid is a subordinate one rather than the service account, `RLIMIT_NOFILE`, and (heavy) that `MAX_MEMORY` kills rather than hangs, `CONTAINER_PIDS_LIMIT` bounds process creation without breaking the session, and `MAX_OUTPUT_SIZE` truncates without failing the run |
-| `results` | Output-directory results: only regular files directly in `output` come back, re-sent unchanged every run, with subdirectories and non-regular entries excluded; the `MAX_RESULT_ATTACHMENTS` cap and its `omitted_files`; that `deleted_files` is gone from the response; that a non-UTF-8 filename is omitted rather than fatal; and that awkward filenames (quotes, newlines, spaces, non-ASCII) survive `Content-Disposition` exactly |
+| `results` | Output-directory results: only regular files directly in `output` come back, re-sent unchanged every run, with subdirectories and non-regular entries excluded; the `MAX_RESULT_ATTACHMENTS` cap and its `omitted_files`; the three `output_files_mode` values (`none` hides the files from the response while leaving them in the session, `filenames` names them all uncapped with no content, an unknown value is a `400`); that `deleted_files` is gone from the response; that a non-UTF-8 filename is omitted rather than fatal; and that awkward filenames (quotes, newlines, spaces, non-ASCII) survive `Content-Disposition` exactly |
 | `errors` | The documented status codes for malformed `/execute` and `/sessions` requests, and that a rejected request leaves neither attachments nor session slots behind |
 | `network` | That the sandbox has the outbound access `CONTAINER_NETWORK` intends, that `internet_access=false` takes it away without breaking the run, and that executed code **cannot** reach the API that is running it |
 

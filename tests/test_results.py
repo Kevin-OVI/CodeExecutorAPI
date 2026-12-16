@@ -297,3 +297,70 @@ async def test_output_directory_removed_or_replaced(client: aiohttp.ClientSessio
         f"The output directory must work again after the symlink was removed: {sorted(result['files'])}"
     )
     print("Output directory recreated after the symlink was deleted (as expected)")
+
+
+@acceptance(group="results")
+async def test_output_files_mode_none(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
+    """`output_files_mode=none` returns a result with no file information at all.
+
+    The files still exist in the session - the mode only selects what the response carries -
+    so the files API still lists and serves them afterwards.
+    """
+    result = await execute(
+        client, api_url, "bash",
+        "echo one > output/one.txt && echo two > output/two.txt",
+        session_id=session_id, output_files_mode="none",
+    )
+    print(f"output_files_mode=none run: return_code={result['return_code']} json keys={sorted(result)}")
+    assert result["return_code"] == 0, f"Writing the files failed: {result['output']!r}"
+    assert result["files"] == {}, f"'none' must send no file parts: {result['files']}"
+    assert "omitted_files" not in result, f"'none' must leave omitted_files out: {result!r}"
+    assert "output_files" not in result, f"'none' must leave output_files out: {result!r}"
+    print("'none' -> no file parts, no file keys in the JSON (as expected)")
+
+    async with client.get(f"{api_url}/sessions/{session_id}/files/output") as response:
+        assert response.status == 200, f"Expected 200 listing the output directory, got {response.status}"
+        names = {entry["name"] for entry in (await response.json())["entries"]}
+    assert {"one.txt", "two.txt"} <= names, f"The files must still exist, listing shows: {names!r}"
+    async with client.get(f"{api_url}/sessions/{session_id}/files/output/one.txt") as response:
+        assert response.status == 200, f"Expected 200 fetching one.txt, got {response.status}"
+        assert (await response.read()) == b"one\n", "one.txt lost or corrupted its content"
+    print("The files are still listed and readable through the files API (as expected)")
+
+
+@acceptance(group="results", timeout=300.0)
+async def test_output_files_mode_filenames(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
+    """`output_files_mode=filenames` names every output file in the JSON result, with no file parts.
+
+    The names are uncapped by MAX_RESULT_ATTACHMENTS - the cap bounds the bytes the content
+    costs, and the list is what the collector already produced - and the files stay unopened,
+    so even a name that is not valid UTF-8 is listed (the listing decodes it with
+    surrogateescape and JSON round-trips it, as omitted_files already proves).
+    """
+    result = await execute(
+        client, api_url, "bash",
+        r"echo a > output/a.txt && echo b > output/b.txt && printf 'x' > $'output/bad_\xff\xfe.txt'",
+        session_id=session_id, output_files_mode="filenames",
+    )
+    print(f"output_files_mode=filenames run: return_code={result['return_code']} output_files={result.get('output_files')!r}")
+    assert result["return_code"] == 0, f"Writing the files failed: {result['output']!r}"
+    assert result["files"] == {}, f"'filenames' must send no file parts: {result['files']}"
+    assert "omitted_files" not in result, f"'filenames' must leave omitted_files out: {result!r}"
+    assert result["output_files"] == ["a.txt", "b.txt", "bad_\udcff\udcfe.txt"], (
+        f"'filenames' must list every output file sorted, got {result.get('output_files')!r}"
+    )
+    print("'filenames' -> every name in the JSON, non-UTF-8 included, no content (as expected)")
+
+    # Past MAX_RESULT_ATTACHMENTS the names still all come back: only the content is capped.
+    total = cfg.max_result_attachments + 50
+    result = await execute(
+        client, api_url, "bash",
+        f"rm -rf output/* && for i in $(seq 1 {total}); do printf 'content %s' \"$i\" > \"output/out_$i.txt\"; done",
+        session_id=session_id, output_files_mode="filenames",
+    )
+    assert result["return_code"] == 0, f"Creating {total} files failed: {result['output']!r}"
+    assert result["files"] == {}, f"'filenames' must send no file parts even past the cap: {result['files']}"
+    assert result["output_files"] == sorted(f"out_{i}.txt" for i in range(1, total + 1)), (
+        f"The name list must be uncapped: expected {total} names, got {len(result['output_files'])}"
+    )
+    print(f"{total} files -> {len(result['output_files'])} names, zero attachments (as expected)")
