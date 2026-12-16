@@ -5,7 +5,7 @@ import logging
 from aiohttp import MultipartWriter, web
 from aiohttp.http_exceptions import BadHttpMessage
 
-from ..config import MAX_CODE_LENGTH, MAX_RESULT_ATTACHMENTS
+from ..config import MAX_CODE_LENGTH, MAX_RESULT_ATTACHMENTS, OUTPUT_DIRECTORY
 from ..executor import run_code_async
 from ..file_helpers import read_content
 from ..sessions import (
@@ -113,30 +113,32 @@ async def handle_execute(request: web.Request) -> web.Response:
             async with session_manager.execution_slot():
                 result = await run_code_async(session, language, code, internet_access=allow_network)
 
-                # Split the run's changed files into what this response carries and what it
+                # Split the run's output files into what this response carries and what it
                 # only names. Everything is opened up front because the JSON part comes first
                 # and has to already know the final omitted list, so a file that turns out to
                 # be unreadable has to be discovered before that part is written.
                 #
-                # `changed_files` is sorted, so the cut is deterministic and `omitted_files`
+                # `output_files` is sorted, so the cut is deterministic and `omitted_files`
                 # comes out sorted too. An unreadable file does not consume an attachment
                 # slot, so a full response still carries MAX_RESULT_ATTACHMENTS files.
                 payloads = []
                 omitted_files = []
                 try:
-                    for sub_path in result.changed_files:
+                    for name in result.output_files:
                         if len(payloads) >= MAX_RESULT_ATTACHMENTS:
-                            omitted_files.append(sub_path)
+                            omitted_files.append(name)
                             continue
                         try:
-                            payloads.append(await session.read_file(sub_path, field_name="attachments"))
+                            payloads.append(await session.read_file(
+                                f"{OUTPUT_DIRECTORY}/{name}", field_name="attachments", disposition_name=name,
+                            ))
                         except (OSError, UnicodeError) as exc:
                             # EIO is the file helper failing, not this file: a 500, not an
                             # attachment quietly reported as omitted.
                             if isinstance(exc, OSError) and exc.errno == errno.EIO:
                                 raise
-                            LOGGER.warning("Omitting unreadable result attachment %s", sub_path)
-                            omitted_files.append(sub_path)
+                            LOGGER.warning("Omitting unreadable result attachment %s", name)
+                            omitted_files.append(name)
                 except BaseException:
                     # Each payload owns an open file; close them now rather than leave them to
                     # the garbage collector. `close()` schedules the file's closing without
@@ -152,7 +154,6 @@ async def handle_execute(request: web.Request) -> web.Response:
                             "return_code": result.execution_result.return_code,
                             "execution_time": result.execution_result.execution_time,
                             "timed_out": result.execution_result.timed_out,
-                            "deleted_files": result.deleted_files,
                             "omitted_files": omitted_files,
                         },
                     )

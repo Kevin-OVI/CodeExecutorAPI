@@ -23,6 +23,7 @@ from ..config import (
     MAX_CPU_CORES,
     MAX_MEMORY,
     MAX_OUTPUT_SIZE,
+    OUTPUT_DIRECTORY,
     PODMAN_CHECK_TIMEOUT_SECONDS,
     PODMAN_IMAGE_PREFIX,
 )
@@ -41,8 +42,7 @@ class ExecutionResult(NamedTuple):
 
 class CodeExecutionResult(NamedTuple):
     execution_result: ExecutionResult
-    changed_files: list[str]
-    deleted_files: list[str]
+    output_files: list[str]
 
 
 def _close_noerror(fd: int):
@@ -52,28 +52,21 @@ def _close_noerror(fd: int):
         pass
 
 
-type _Signature = tuple[int, int, int, int]
+async def _collect_output_files(session: Session) -> list[str]:
+    """Name every regular file directly in the session's output directory, sorted.
 
-
-async def _snapshot_session(session: Session) -> dict[str, _Signature]:
-    """Map every regular file in the session to a cheap change-detection stamp.
-
-    The walk runs in the file helper, since executed code can leave directories the API itself
-    cannot enter. It skips hidden directories at any depth: the session directory doubles as
-    the container's `$HOME`, so `.cache`, `.local`, `.npm` and friends fill up with package
-    manager noise that is never a meaningful execution result. Symlinks and other non-regular
-    entries are never reported, so they can be neither returned as results nor followed off the
-    session tree.
-
-    The stamp is `(st_ino, st_size, st_mtime_ns, st_ctime_ns)` rather than a content hash: one
-    `lstat` instead of a full read. `st_ino` catches a delete-and-recreate, and `st_ctime_ns`
-    catches an `mtime` rewound with `utimensat` (which bumps `ctime` itself) as well as any
-    metadata-only change.
+    The listing runs in the file helper, which opens the output directory without
+    following symlinks, so a symlink sitting in it is reported as one and skipped.
+    A run whose code removed the output directory, or replaced it with a symlink or a
+    plain file, simply produced no collectable results: the files still exist and stay
+    reachable through the files API, so the response reports an empty output directory
+    rather than failing a run that already succeeded.
     """
-    rows, fd = await session.fs_helper.call("snapshot", session=session.directory_name)
-    if fd is not None:
-        _close_noerror(fd)
-    return {sub_path: (ino, size, mtime_ns, ctime_ns) for sub_path, ino, size, mtime_ns, ctime_ns in rows}
+    try:
+        listing = await session.list_directory(OUTPUT_DIRECTORY)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return sorted(entry["name"] for entry in listing["entries"] if entry["type"] == "file")
 
 
 def read_max_and_close(master_fd: int, slave_fd: int, stop_evt: threading.Event, max_size: int = MAX_OUTPUT_SIZE) -> bytes:
@@ -132,19 +125,16 @@ async def _remove_container(container_name: str) -> bool:
 
 
 class ExecutionEnvironment:
-    """One container run against a session, plus the before/after diff of its files.
+    """One container run against a session.
 
-    Build it with `create`, which stamps every file in the session, so it must happen before
-    the container starts - `collect_changes` has nothing to compare against otherwise. Neither
-    half takes a lock; the caller's session lock is what keeps a concurrent write out.
+    Construct it with the session's output directory already in place, so executed code
+    can write its results there without creating anything. It takes no lock; the caller's
+    session lock is what keeps a concurrent write out.
     """
 
-    __slots__ = ("session", "language", "code", "internet_access", "container_name", "input_files")
+    __slots__ = ("session", "language", "code", "internet_access", "container_name")
 
-    def __init__(
-            self, session: Session, language: str, code: str, internet_access: bool,
-            input_files: dict[str, _Signature],
-    ):
+    def __init__(self, session: Session, language: str, code: str, internet_access: bool):
         if language not in LANGUAGES:
             raise ValueError(f"Unsupported language: {language}")
         self.session = session
@@ -153,18 +143,6 @@ class ExecutionEnvironment:
         self.internet_access = internet_access
 
         self.container_name = f"ce_{secrets.token_urlsafe(16)}"
-
-        self.input_files = input_files
-
-    @classmethod
-    async def create(
-            cls, session: Session, language: str, code: str, *, internet_access: bool,
-    ) -> "ExecutionEnvironment":
-        """Stamp the session's files and return an environment ready to run.
-
-        A factory because taking the snapshot is an await, which a constructor cannot do.
-        """
-        return cls(session, language, code, internet_access, await _snapshot_session(session))
 
     async def run_container(self) -> ExecutionResult:
         return_code = -1
@@ -268,29 +246,13 @@ class ExecutionEnvironment:
             return_code=return_code, execution_time=execution_time, timed_out=timed_out,
         )
 
-    async def collect_changes(self) -> tuple[list[str], list[str]]:
-        """Return `(changed_files, deleted_files)` for the finished run, both complete.
-
-        The whole session is walked - it is bounded by the session's inode quota - and every
-        difference is reported. Deciding how many of these fit in a response is the caller's
-        job, since the caller is what opens and serialises them.
-
-        Both lists are sorted, so a caller that has to truncate cuts deterministically.
-        """
-        current_files = await _snapshot_session(self.session)
-        changed_files = sorted(
-            sub_path for sub_path, signature in current_files.items()
-            if self.input_files.get(sub_path) != signature
-        )
-        return changed_files, sorted(self.input_files.keys() - current_files.keys())
-
 
 async def run_code_async(session: Session, language: str, code: str, *, internet_access: bool) -> CodeExecutionResult:
-    environment = await ExecutionEnvironment.create(session, language, code, internet_access=internet_access)
+    await session.ensure_directory(OUTPUT_DIRECTORY)
+    environment = ExecutionEnvironment(session, language, code, internet_access)
     execution_result = await environment.run_container()
-    changed_files, deleted_files = await environment.collect_changes()
+    output_files = await _collect_output_files(session)
     return CodeExecutionResult(
         execution_result=execution_result,
-        changed_files=changed_files,
-        deleted_files=deleted_files,
+        output_files=output_files,
     )

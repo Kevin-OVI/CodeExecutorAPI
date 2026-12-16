@@ -60,7 +60,7 @@ async def test_internet_access_disabled(client: aiohttp.ClientSession, api_url: 
         "report['interfaces'] = sorted(name for _, name in socket.if_nameindex())\n"
         "with open('/proc/net/route') as routes:\n"
         "    report['default_route'] = any(row.split()[1] == '00000000' for row in routes.readlines()[1:])\n"
-        "open('offline.txt', 'w').write('written without a network')\n"
+        "open('output/offline.txt', 'w').write('written without a network')\n"
         "print(json.dumps(report))"
     )
 

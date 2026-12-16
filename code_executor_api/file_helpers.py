@@ -101,24 +101,33 @@ async def write_to_fd(fd: int, content: SupportedContentType, max_size: int) -> 
         raise
 
 
+_PLAIN_FILENAME = re.compile(r"[A-Za-z0-9._-]+")
 _NON_ASCII_FILENAME = re.compile(r"[^A-Za-z0-9._-]")
 
 
-def _content_disposition(sub_path: str, field_name: str | None) -> str:
-    """Build a `Content-Disposition` that can carry a full session sub_path.
+def _content_disposition(name: str, field_name: str | None) -> str:
+    """Build a `Content-Disposition` that hands `name` back to the client exactly.
 
-    A plain `filename` cannot portably hold one: RFC 6266 tells recipients to strip
-    directory components, and percent-escapes have no defined meaning there, so a client
-    reading `filename="out%2Ff.txt"` gets that string literally. The exact sub_path
-    therefore goes in the RFC 5987 `filename*` extended parameter - which clients decode
-    back to `out/f.txt` - and `filename` keeps a flattened ASCII fallback for clients that
-    only understand it.
+    `name` is what the client should call the file: a bare file name for execute
+    attachments, a session sub_path for the files API. A plain `filename` parameter is
+    used whenever the name is plain ASCII tokens, which is what every client reads. A
+    name outside that set cannot be carried exactly in a plain parameter: RFC 6266
+    tells recipients to strip directory components and leaves percent-escapes
+    undefined, and quotes or control characters are header syntax. Those names go in
+    the RFC 5987 `filename*` extended parameter instead - which clients decode back
+    to the exact name - and `filename` keeps a flattened ASCII fallback for clients
+    that only understand it.
 
-    `filename*` percent-encodes everything outside the unreserved set, so a name chosen by
-    executed code cannot smuggle a quote or a CRLF into the header.
+    `filename*` percent-encodes everything outside the unreserved set, so a name
+    chosen by executed code cannot smuggle a quote or a CRLF into the header.
     """
-    fallback = _NON_ASCII_FILENAME.sub("_", sub_path.replace("/", "_")) or "attachment"
-    parameters = [f'filename="{fallback}"', f"filename*=UTF-8''{quote(sub_path, safe='')}"]
+    parameters = []
+    if _PLAIN_FILENAME.fullmatch(name):
+        parameters.append(f'filename="{name}"')
+    else:
+        fallback = _NON_ASCII_FILENAME.sub("_", name.replace("/", "_")) or "attachment"
+        parameters.append(f'filename="{fallback}"')
+        parameters.append(f"filename*=UTF-8''{quote(name, safe='')}")
     if field_name is not None:
         parameters.insert(0, f'name="{field_name}"')
     return "; ".join(["attachment", *parameters])

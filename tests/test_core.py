@@ -79,26 +79,33 @@ async def test_execute_persistence(client: aiohttp.ClientSession, api_url: str, 
 
     result = await execute(
         client, api_url, "python",
-        "with open('hello.txt') as f:\n    data = f.read()\nwith open('output.txt', 'w') as f:\n    f.write(data.upper())\nprint('done')",
+        "with open('hello.txt') as f:\n    data = f.read()\n"
+        "with open('output/upper.txt', 'w') as f:\n    f.write(data.upper())\nprint('done')",
         session_id=session_id,
     )
     print(f"Execute #1: output={result['output']!r} return_code={result['return_code']} "
-          f"files={list(result['files'])} deleted_files={result['deleted_files']}")
-    assert result["files"].get("output.txt") == b"HELLO WORLD", "output.txt was not persisted correctly"
+          f"files={list(result['files'])}")
+    assert result["files"].get("upper.txt") == b"HELLO WORLD", "output/upper.txt was not persisted correctly"
 
-    result = await execute(client, api_url, "python", "import os\nos.remove('output.txt')\nprint('removed')", session_id=session_id)
-    print(f"Execute #2: output={result['output']!r} deleted_files={result['deleted_files']}")
-    assert "output.txt" in result["deleted_files"], "output.txt deletion was not detected"
+    result = await execute(client, api_url, "python", "import os\nos.remove('output/upper.txt')\nprint('removed')", session_id=session_id)
+    print(f"Execute #2: output={result['output']!r} files={list(result['files'])}")
+    assert "deleted_files" not in result, "deleted_files must be gone from the response JSON"
+    assert result["files"] == {}, "A deleted output file must vanish from the results"
+
+    async with client.get(f"{api_url}/sessions/{session_id}/files/output/upper.txt") as response:
+        assert response.status == 404, f"Expected 404 after the delete, got {response.status}"
+    print("The deleted output file is gone from the session and the results (as expected)")
 
 
 @acceptance(group="core")
 async def test_execute_attachments(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
     result = await execute(
-        client, api_url, "bash", "cat attached.txt | tr a-z A-Z > attached_upper.txt",
+        client, api_url, "bash", "cat attached.txt | tr a-z A-Z > output/attached_upper.txt",
         session_id=session_id, attachments={"attached.txt": b"attach me"},
     )
     print(f"Execute with attachment: output={result['output']!r} files={list(result['files'])}")
     assert result["files"].get("attached_upper.txt") == b"ATTACH ME", "attachment was not processed correctly"
+    assert "attached.txt" not in result["files"], "An input attachment must not come back as a result"
 
     async with client.get(f"{api_url}/sessions/{session_id}/files/attached.txt") as response:
         assert response.status == 200, f"GET attached.txt failed: {response.status}"
@@ -133,11 +140,8 @@ async def test_code_can_use_uploads(client: aiohttp.ClientSession, api_url: str,
         "-- uploads must be owned by the container user"
     )
     assert output.startswith("uploaded\n"), f"Executed code read unexpected content: {output!r}"
-    assert result["files"].get("uploads/nested/data.txt") == b"uploaded\nappended\n", (
-        "The appended upload was not returned as an attachment"
-    )
-    assert result["files"].get("uploads/nested/sibling.txt") == b"sibling\n", (
-        "A file created next to the upload was not returned as an attachment"
+    assert result["files"] == {} and result["omitted_files"] == [], (
+        f"Files outside the output directory must not come back as results: {result['files']}"
     )
 
     async with client.get(f"{api_url}/sessions/{session_id}/files/uploads/nested/data.txt") as response:
@@ -151,25 +155,26 @@ async def test_code_can_use_uploads(client: aiohttp.ClientSession, api_url: str,
 async def test_api_can_use_code_files(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
     """What executed code creates privately is still attached, listed, read and deleted by the API.
 
-    The code creates a 0700 directory holding a 0600 file. Both are owned by CONTAINER_USER_ID,
-    which on the host is not the service account, so the API only reaches them through its file
-    helper.
+    The code creates a 0700 directory holding a 0600 file, and a 0600 file directly in the
+    output directory. All are owned by CONTAINER_USER_ID, which on the host is not the service
+    account, so the API only reaches them through its file helper.
     """
     result = await execute(
         client, api_url, "bash",
         "mkdir -m 0700 private && echo secret > private/secret.txt && chmod 0600 private/secret.txt "
-        "&& stat -c '%a %n' private private/secret.txt",
+        "&& echo hidden > output/secret.txt && chmod 0600 output/secret.txt "
+        "&& stat -c '%a %n' private private/secret.txt output/secret.txt",
         session_id=session_id,
     )
     output = plain(result["output"])
     print(f"Create private files: output={output!r} return_code={result['return_code']} "
           f"files={list(result['files'])}")
-    assert result["return_code"] == 0, f"Creating the private directory and file failed: {output!r}"
-    assert "700 private\n" in output and "600 private/secret.txt" in output, (
+    assert result["return_code"] == 0, f"Creating the private files failed: {output!r}"
+    assert "700 private\n" in output and "600 private/secret.txt\n" in output and "600 output/secret.txt" in output, (
         f"The fixture does not have the intended modes: {output!r}"
     )
-    assert result["files"].get("private/secret.txt") == b"secret\n", (
-        "A 0600 file in a 0700 directory was not returned as an /execute attachment"
+    assert result["files"].get("secret.txt") == b"hidden\n", (
+        "A 0600 file in the output directory was not returned as an /execute attachment"
     )
 
     async with client.get(f"{api_url}/sessions/{session_id}/files/private") as response:
@@ -371,9 +376,9 @@ async def test_special_file_types(client: aiohttp.ClientSession, api_url: str, c
     files = f"{api_url}/sessions/{session_id}/files"
     result = await execute(
         client, api_url, "python",
-        "import os, socket\nos.mkfifo('a_fifo')\n"
-        "s = socket.socket(socket.AF_UNIX)\ns.bind('a_socket')\n"
-        "open('normal.txt','w').write('normal')\nprint('made special files')",
+        "import os, socket\nos.mkfifo('output/a_fifo')\n"
+        "s = socket.socket(socket.AF_UNIX)\ns.bind('output/a_socket')\n"
+        "open('output/normal.txt','w').write('normal')\nprint('made special files')",
         session_id=session_id,
     )
     assert result["return_code"] == 0, f"Creating the special files failed: {result['output']!r}"
@@ -382,7 +387,7 @@ async def test_special_file_types(client: aiohttp.ClientSession, api_url: str, c
     )
     print(f"FIFO and socket excluded from attachments (got {sorted(result['files'])}, as expected)")
 
-    async with client.get(f"{files}/") as response:
+    async with client.get(f"{files}/output") as response:
         entries = {entry["name"]: entry for entry in (await response.json())["entries"]}
     for name in ("a_fifo", "a_socket"):
         assert entries[name]["type"] == "other", (
@@ -392,7 +397,7 @@ async def test_special_file_types(client: aiohttp.ClientSession, api_url: str, c
 
     failures = []
     for name in ("a_fifo", "a_socket"):
-        async with client.get(f"{files}/{name}") as response:
+        async with client.get(f"{files}/output/{name}") as response:
             status, body = response.status, (await response.text())[:120]
         print(f"GET the {name} -> {status} {body!r}")
         if status != 404:
@@ -481,13 +486,13 @@ async def test_interrupted_put_leaves_original(client: aiohttp.ClientSession, ap
     """A PUT that dies mid-body leaves the previous file untouched and no debris behind.
 
     The body streams to a hidden temp file which is only renamed into place once it is whole,
-    so an interrupted upload has nothing to commit. The temp file is dot-prefixed but is a
-    regular file, and only hidden *directories* are excluded from results - so one left behind
-    would show up as an attachment on the next run.
+    so an interrupted upload has nothing to commit. The temp file lands in the target file's
+    parent directory, so staging an upload into the output directory is what turns a leftover
+    into an attachment on the next run.
     """
     files = f"{api_url}/sessions/{session_id}/files"
-    async with client.put(f"{files}/precious.txt", data=b"original bytes") as response:
-        assert response.status == 204, f"PUT precious.txt failed: {response.status}"
+    async with client.put(f"{files}/output/precious.txt", data=b"original bytes") as response:
+        assert response.status == 204, f"PUT output/precious.txt failed: {response.status}"
 
     async def slow_body():
         yield b"x" * 8192
@@ -495,7 +500,7 @@ async def test_interrupted_put_leaves_original(client: aiohttp.ClientSession, ap
         yield b"never sent"
 
     upload = asyncio.create_task(
-        client.put(f"{files}/precious.txt", data=slow_body()).__aenter__()
+        client.put(f"{files}/output/precious.txt", data=slow_body()).__aenter__()
     )
     await asyncio.sleep(1.0)
     upload.cancel()
@@ -503,7 +508,7 @@ async def test_interrupted_put_leaves_original(client: aiohttp.ClientSession, ap
         await upload
     print("Interrupted a PUT part-way through its body")
 
-    async with client.get(f"{files}/precious.txt") as response:
+    async with client.get(f"{files}/output/precious.txt") as response:
         assert response.status == 200, f"The original file vanished: {response.status}"
         content = await response.read()
     assert content == b"original bytes", (
@@ -514,9 +519,9 @@ async def test_interrupted_put_leaves_original(client: aiohttp.ClientSession, ap
     result = await execute(client, api_url, "bash", "true", session_id=session_id)
     debris = [name for name in result["files"] if name.startswith(".code_executor_upload_")]
     assert not debris, f"An interrupted PUT left its staging file behind: {debris}"
-    async with client.get(f"{files}/") as response:
+    async with client.get(f"{files}/output") as response:
         names = [entry["name"] for entry in (await response.json())["entries"]]
     assert not [n for n in names if n.startswith(".code_executor_upload_")], (
-        f"An interrupted PUT left a staging file in the session: {names}"
+        f"An interrupted PUT left a staging file in the output directory: {names}"
     )
     print("No staging file left behind (as expected)")

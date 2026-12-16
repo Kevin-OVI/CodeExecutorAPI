@@ -191,8 +191,13 @@ class Session:
             os.close(fd)
         return result
 
-    async def read_file(self, sub_path: str, field_name: str | None = None) -> IOBasePayload:
+    async def read_file(
+            self, sub_path: str, field_name: str | None = None, disposition_name: str | None = None,
+    ) -> IOBasePayload:
         """Open a regular file in the session as a response payload that owns its descriptor.
+
+        The payload presents `disposition_name` when given, instead of the sub_path it
+        opened - the execute endpoints open `output/<name>` but present the bare name.
 
         The helper does the confined walk and reports anything with no content to serve - a
         symlink, a socket, a device node with no driver behind it - as `FileNotFoundError`,
@@ -213,7 +218,17 @@ class Session:
         except BaseException:
             os.close(fd)
             raise
-        return read_file(fd, filename=normalised_sub_path, field_name=field_name)
+        presented_name = normalised_sub_path if disposition_name is None else disposition_name
+        return read_file(fd, filename=presented_name, field_name=field_name)
+
+    async def ensure_directory(self, sub_path: str) -> None:
+        """Create `sub_path` as a directory owned by the container user, if it is missing.
+
+        An existing directory is accepted as is; anything else at that name raises
+        `OSError(EEXIST)`, since replacing what executed code left there is the caller's
+        decision to make.
+        """
+        await self._call("ensure_directory", sub_path=normalize_sub_path(sub_path))
 
     async def list_directory(self, sub_path: str) -> dict[str, Any]:
         """List one directory level, without following symlinks anywhere along the path.

@@ -12,7 +12,7 @@ Linux only: the sandbox depends on rootless Podman, and the per-session limits o
 - Sandboxed execution via `podman run` with CPU/memory/pid/ulimit caps and a hard wall-clock timeout
 - Supports python, bash, javascript, typescript, c, c++, java, c#, rust
 - Sessions persist a working directory across executions, guarded by a per-session lock; idle sessions expire automatically
-- `execute` reports what changed: created/modified files (returned as multipart attachments, capped at `MAX_RESULT_ATTACHMENTS` with the remainder named in `omitted_files`) and deleted files
+- `execute` returns the files of the session's output directory as multipart attachments, capped at `MAX_RESULT_ATTACHMENTS` with the remainder named in `omitted_files`
 - Per-session byte *and* inode limits enforced by the kernel via XFS project quotas, so runaway file creation fails inside the sandbox rather than breaking the API
 
 ## Requirements
@@ -98,7 +98,7 @@ Read from the environment at import (see `code_executor_api/config.py`). A malfo
 | `MAX_CODE_LENGTH` | `65536` | Bytes; must stay under the kernel's `MAX_ARG_STRLEN` (128 KiB), since code is passed as one `podman run` argv entry |
 | `MAX_SESSION_SIZE` | `104857600` | Bytes per session, enforced only by the XFS quota - see [Enforcing `MAX_SESSION_SIZE`](#enforcing-max_session_size-with-an-xfs-project-quota) |
 | `MAX_SESSION_ENTRIES` | `32768` | Inodes per session (files, directories and symlinks alike), enforced the same way. Keep it well clear of what a real workload installs - a scientific Python stack is roughly 15000 |
-| `MAX_RESULT_ATTACHMENTS` | `256` | Changed files returned as `/execute` parts; the rest are named in `omitted_files`, and execution is never failed over it |
+| `MAX_RESULT_ATTACHMENTS` | `256` | Files returned as `/execute` parts; the rest are named in `omitted_files`, and execution is never failed over it |
 | `MAX_SESSIONS` | `64` | Once reached, creating a session evicts the least-recently-used idle one - see `SESSION_EVICTION_MIN_IDLE_SECONDS` |
 | `MAX_CONCURRENT_EXECUTIONS` | `4` | |
 | `CONTAINER_PIDS_LIMIT` | `128` | |
@@ -185,24 +185,26 @@ curl -X DELETE http://127.0.0.1:40003/sessions/{session_id}/files/some/path.txt
 Response is `multipart/mixed`: the first part is `application/json` -
 
 ```json
-{"output": "...", "return_code": 0, "execution_time": 0.42, "timed_out": false, "deleted_files": [], "omitted_files": []}
+{"output": "...", "return_code": 0, "execution_time": 0.42, "timed_out": false, "omitted_files": []}
 ```
 
-- followed by one file part per file created or modified during the run, capped at `MAX_RESULT_ATTACHMENTS`.
+- followed by one file part per regular file directly in the session's output directory, capped at `MAX_RESULT_ATTACHMENTS`.
 
-Each attachment part carries its session sub_path in the RFC 5987 extended parameter, with a flattened ASCII `filename` for clients that only understand that one:
+Notes on what gets returned:
+
+- The output directory is `output` - `/app/output` inside the container, since the session directory is mounted at `/app` and is the code's working directory. The API creates it before every execution, owned by the user the code runs as, so the code can write results into it without creating anything.
+- Everything in it comes back every time: there is no change detection, so a file a previous run (or a `PUT`) left in `output` is returned again on each execution. Deleted files are simply absent from the next response.
+- Only regular files directly in `output` are returned. Subdirectories - and their contents - are excluded, as are symlinks and other non-regular entries, which the listing reports and never follows.
+- `omitted_files` names the output files that did not fit under `MAX_RESULT_ATTACHMENTS` (or that could not be read back, including filenames not representable as UTF-8). The run still succeeded. Files in a live persistent session can be fetched individually with `GET /sessions/{id}/files/output/{name}`; a throwaway `/execute` session is destroyed after the call, so its omitted files cannot be fetched later.
+- Each attachment part carries its file name - just the name, not a path - in a plain `filename` parameter when the name is plain ASCII, and in the RFC 5987 extended parameter otherwise:
 
 ```
-Content-Disposition: attachment; name="attachments"; filename="out_file.txt"; filename*=UTF-8''out%2Ffile.txt
+Content-Disposition: attachment; name="attachments"; filename="out_file.txt"
+Content-Disposition: attachment; name="attachments"; filename="caf_.txt"; filename*=UTF-8''caf%C3%A9.txt
 ```
 
-Read `filename*` (aiohttp's `part.filename` already prefers it) to get the exact sub_path, matching the raw sub_paths in `deleted_files` and `omitted_files`. A plain `filename` cannot carry one: RFC 6266 has recipients strip directory components, and percent-escapes have no defined meaning there. `filename*` also keeps names containing quotes, newlines or non-ASCII characters - all of which executed code can create - from altering the header.
-
-Notes on what counts as changed:
-
-- `omitted_files` names the changed files that did not fit under `MAX_RESULT_ATTACHMENTS` (or that could not be read back, including filenames not representable as UTF-8). The run still succeeded. Readable files in a live persistent session can be fetched individually with `GET /sessions/{id}/files/{path}`; a throwaway `/execute` session is destroyed after the call, so its omitted files cannot be fetched later. `deleted_files` is never truncated.
-- Change detection compares `(inode, size, mtime, ctime)` rather than hashing contents, so rewriting a file with byte-identical content counts as a modification and comes back as an attachment.
-- Hidden directories are excluded at every depth. The session directory is also the container's `$HOME`, so `.cache`, `.local`, `.npm` and the like would otherwise flood the response with package-manager noise. They still occupy the session's byte and inode quotas, and are still visible through the files API.
+Read `part.filename` (aiohttp prefers `filename*` when present) to get the exact name. A plain `filename` cannot carry every name exactly: RFC 6266 has recipients strip directory components and leaves percent-escapes undefined, so anything outside plain ASCII tokens - non-ASCII, quotes, newlines, a `%` - travels in `filename*` instead, which also keeps such names from altering the header.
+- Code that removes the output directory, or replaces it with a symlink or a plain file, gets a successful run with no attachments: the files still exist and stay visible through the files API. A non-directory already sitting at `output` when an execution starts fails the request with `500`; delete or move it through the files API to recover.
 
 Error statuses: `400` invalid input (bad language, invalid path), `404` missing session, `409` session lock timeout, `413` request/session limit, `503` unavailable capacity (for session creation: every session is busy or used within `SESSION_EVICTION_MIN_IDLE_SECONDS`, so none could be evicted), `500` unexpected error fallback (including a failure to apply the session's XFS quota, when `SESSION_QUOTA_MOUNTPOINT` is configured).
 
@@ -229,7 +231,7 @@ Each test is handed its own freshly created session, and its own is deleted afte
 | `core` | Session and file lifecycle, `PUT`/`GET`/`DELETE` including nested parents, directories, symlinks and zero-byte bodies, directory listings, sub_path containment, that an interrupted `PUT` leaves the original file intact with no staging debris, and that files cross the two owners both ways: executed code can append to an upload, and the API attaches, lists, reads and deletes a `0600` file code made in a `0700` directory |
 | `languages` | All nine languages: module styles for `javascript`, type syntax for `typescript` (and that it is CommonJS, so top-level `await` fails), and for each compiled language a hello world, a compile error with diagnostics, and the requirement that nothing is left in the session directory |
 | `sandbox` | Read-only root filesystem, symlink containment, that the container uid is a subordinate one rather than the service account, `RLIMIT_NOFILE`, and (heavy) that `MAX_MEMORY` kills rather than hangs, `CONTAINER_PIDS_LIMIT` bounds process creation without breaking the session, and `MAX_OUTPUT_SIZE` truncates without failing the run |
-| `results` | Change detection including cases a naive `(size, mtime)` stamp would miss, the `MAX_RESULT_ATTACHMENTS` cap and its `omitted_files`, that `deleted_files` is never truncated, that a non-UTF-8 filename is omitted rather than fatal, and that awkward filenames (quotes, newlines, spaces, non-ASCII, nested paths) survive `Content-Disposition` exactly |
+| `results` | Output-directory results: only regular files directly in `output` come back, re-sent unchanged every run, with subdirectories and non-regular entries excluded; the `MAX_RESULT_ATTACHMENTS` cap and its `omitted_files`; that `deleted_files` is gone from the response; that a non-UTF-8 filename is omitted rather than fatal; and that awkward filenames (quotes, newlines, spaces, non-ASCII) survive `Content-Disposition` exactly |
 | `errors` | The documented status codes for malformed `/execute` and `/sessions` requests, and that a rejected request leaves neither attachments nor session slots behind |
 | `network` | That the sandbox has the outbound access `CONTAINER_NETWORK` intends, that `internet_access=false` takes it away without breaking the run, and that executed code **cannot** reach the API that is running it |
 
@@ -462,7 +464,7 @@ Both hard limits are verified after they are set, because `limit` can exit 0 wit
 - `code_executor_api/validation.py` - sub_path normalization, language/null-byte validation
 - `code_executor_api/file_helpers.py` - streaming reads/writes (bounded per file) shared by sessions and file uploads
 - `code_executor_api/sessions.py` - `Session`/`SessionManager`: locking, creation/deletion, expiry sweep, and (when `SESSION_QUOTA_MOUNTPOINT` is set) per-session XFS project quota setup
-- `code_executor_api/executor/podman_executor.py` - Podman container invocation and file-diffing
+- `code_executor_api/executor/podman_executor.py` - Podman container invocation and collecting the session's output directory
 - `code_executor_api/routes/` - `/sessions`, `/sessions/{id}/files/{path}`, `/execute` (and `/sessions/{id}/execute`), `/health` handlers
 - `executor_images/` - one directory per sandbox image, each with its `Containerfile` and, for the compiled languages, the `executors/*.sh` scripts that compile and run them; `pull.sh` pulls the published images from GHCR (the primary way to get them) and `build.sh` builds them all locally (see [Sandbox images](#sandbox-images))
 

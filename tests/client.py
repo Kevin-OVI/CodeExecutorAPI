@@ -68,9 +68,9 @@ async def execute(
             if part.headers.get(aiohttp.hdrs.CONTENT_TYPE) == "application/json":
                 result = json.loads(await part.read(decode=False))
             else:
-                # part.filename resolves the RFC 5987 `filename*` parameter, so a nested
-                # attachment arrives as its real sub_path ("out/file.txt") with no decoding
-                # needed here.
+                # part.filename resolves the RFC 5987 `filename*` parameter when one is present
+                # and the plain `filename` otherwise, so an attachment arrives as its exact
+                # file name (execute attachments are output-directory files presented bare).
                 files[part.filename] = await part.read(decode=False)
         result["files"] = files
         return result

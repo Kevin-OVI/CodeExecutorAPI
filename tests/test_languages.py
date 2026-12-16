@@ -38,7 +38,7 @@ async def test_typescript(client: aiohttp.ClientSession, api_url: str, cfg: Conf
     for style, code in snippets.items():
         result = await execute(client, api_url, "typescript", code, session_id=session_id)
         assert result["return_code"] == 0 and "ok true" in plain(result["output"]), f"typescript {style} failed: {result}"
-        assert not result["files"], f"typescript {style} left files behind in the session: {sorted(result['files'])}"
+        assert not result["files"], f"typescript {style} left files behind in the output directory: {sorted(result['files'])}"
         print(f"Execute typescript ({style}) -> {result['output']!r}")
 
     result = await execute(
@@ -77,7 +77,7 @@ async def test_compiled_languages(client: aiohttp.ClientSession, api_url: str, c
     """Every compiled language runs a hello world and leaves the session untouched.
 
     The second half matters as much as the first: each executor compiles into /tmp, which is
-    a per-run tmpfs, so a toolchain that starts writing into $HOME (the session mount) would
+    a per-run tmpfs, so a toolchain that starts writing into the output directory would
     return its build noise to the caller as attachments. That is the regression d786243 fixed
     for C# and 89dc6b3 fixed for TypeScript, and nothing has watched for it since.
     """
@@ -90,7 +90,7 @@ async def test_compiled_languages(client: aiohttp.ClientSession, api_url: str, c
         if result["return_code"] != 0 or "harness-ok" not in output:
             failures.append(f"{language}: return_code={result['return_code']} output={output!r}")
         elif result["files"]:
-            failures.append(f"{language}: left files in the session: {sorted(result['files'])}")
+            failures.append(f"{language}: left files in the output directory: {sorted(result['files'])}")
     assert not failures, "Compiled languages that did not run cleanly:\n  " + "\n  ".join(failures)
 
 

@@ -94,6 +94,34 @@ def _open_session(args: dict[str, Any]) -> int:
         raise
 
 
+def _open_child_directory(parent_fd: int, name: str, *, create: bool, occupied: Exception) -> int:
+    """Open the directory `name` inside `parent_fd`, creating it first when `create` is set.
+
+    A directory the call creates is owned by the container user, so executed code can work
+    inside it; an existing one is accepted as is, whatever it holds. `name` held by anything
+    but a directory - a symlink, a regular file - raises `occupied` rather than being
+    followed.
+    """
+    created = False
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+    try:
+        fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise occupied from None
+        raise
+    if created:
+        # Through the descriptor rather than the name: executed code may already have
+        # swapped the new directory for something else, and this must not follow it.
+        os.fchown(fd, _container_id, _container_id)
+    return fd
+
+
 @contextlib.contextmanager
 def _open_parent(args: dict[str, Any], create_directories: bool = False, allow_empty: bool = False):
     """Open the directory holding `sub_path`, yielding `(fd, final_name)`.
@@ -107,25 +135,11 @@ def _open_parent(args: dict[str, Any], create_directories: bool = False, allow_e
     parent_fd = _open_session(args)
     try:
         for part in parts[:-1]:
-            created = False
-            if create_directories:
-                try:
-                    os.mkdir(part, 0o700, dir_fd=parent_fd)
-                    created = True
-                except FileExistsError:
-                    pass
-            try:
-                next_fd = os.open(part, _DIRECTORY_FLAGS, dir_fd=parent_fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise _Reject from None
-                raise
+            next_fd = _open_child_directory(
+                parent_fd, part, create=create_directories, occupied=_Reject(),
+            )
             os.close(parent_fd)
             parent_fd = next_fd
-            if created:
-                # Through the descriptor rather than the name: executed code may already have
-                # swapped the new directory for something else, and this must not follow it.
-                os.fchown(parent_fd, _container_id, _container_id)
         yield parent_fd, (parts[-1] if parts else None)
     finally:
         os.close(parent_fd)
@@ -263,67 +277,17 @@ def _list(args: dict[str, Any]) -> tuple[Any, int | None]:
     return entries, None
 
 
-def _snapshot(args: dict[str, Any]) -> tuple[Any, int | None]:
-    """Stamp every regular file in the session as `[sub_path, ino, size, mtime_ns, ctime_ns]`.
+def _ensure_directory(args: dict[str, Any]) -> tuple[Any, int | None]:
+    """Create the directory `sub_path` names, owned by the container user.
 
-    Hidden directories are skipped at any depth: the session directory doubles as the
-    container's `$HOME`, so `.cache`, `.local`, `.npm` and friends fill up with package manager
-    noise that is never a meaningful execution result. Symlinks and other non-regular entries
-    are never reported nor followed: every directory is opened with `O_NOFOLLOW` relative to its
-    parent's descriptor. One descriptor per level is kept open, and a directory that cannot be
-    opened (removed mid-walk, swapped for a symlink) is skipped.
+    Intermediate directories are created on the way too. An existing directory is accepted
+    whatever it holds; anything else at that name - a file, a symlink - reports EEXIST,
+    since replacing what executed code left there is the caller's decision to make.
     """
-    rows = []
-    session_fd = _open_session(args)
-    # Each level: its descriptor, its sub_path prefix, and the subdirectories still to visit.
-    stack: list[tuple[int, str, list[str]]] = []
-    try:
-        directory_fd, prefix = session_fd, ""
-        while True:
-            subdirectories = []
-            try:
-                names = os.listdir(directory_fd)
-            except OSError:
-                names = []
-            for name in names:
-                try:
-                    entry_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISREG(entry_stat.st_mode):
-                    rows.append([
-                        prefix + name,
-                        entry_stat.st_ino,
-                        entry_stat.st_size,
-                        entry_stat.st_mtime_ns,
-                        entry_stat.st_ctime_ns,
-                    ])
-                elif stat.S_ISDIR(entry_stat.st_mode) and not name.startswith("."):
-                    subdirectories.append(name)
-            subdirectories.reverse()
-            stack.append((directory_fd, prefix, subdirectories))
-            directory_fd = -1
-            while stack and directory_fd < 0:
-                parent_fd, parent_prefix, remaining = stack[-1]
-                if not remaining:
-                    stack.pop()
-                    if parent_fd != session_fd:
-                        os.close(parent_fd)
-                    continue
-                name = remaining.pop()
-                try:
-                    directory_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
-                except OSError:
-                    continue
-                prefix = parent_prefix + name + "/"
-            if directory_fd < 0:
-                break
-    finally:
-        for directory_fd, _, _ in stack:
-            if directory_fd != session_fd:
-                os.close(directory_fd)
-        os.close(session_fd)
-    return rows, None
+    occupied = OSError(errno.EEXIST, os.strerror(errno.EEXIST))
+    with _open_parent(args, create_directories=True) as (parent_fd, name):
+        os.close(_open_child_directory(parent_fd, name, create=True, occupied=occupied))
+    return None, None
 
 
 def _remove_tree(args: dict[str, Any]) -> tuple[Any, int | None]:
@@ -399,7 +363,7 @@ _OPERATIONS: dict[str, Callable[[dict[str, Any]], tuple[Any, int | None]]] = {
     "discard": _discard,
     "delete": _delete,
     "list": _list,
-    "snapshot": _snapshot,
+    "ensure_directory": _ensure_directory,
     "remove_tree": _remove_tree,
 }
 
@@ -480,7 +444,7 @@ def main() -> int:
         except ValueError:
             _log("malformed request, exiting")
             return 1
-        # One thread per request, so that a long `remove_tree` or `snapshot` does not hold up
+        # One thread per request, so that a long `remove_tree` or `list` does not hold up
         # other sessions' operations. Daemon threads: the API closing the socket ends the helper,
         # whatever is still running.
         threading.Thread(target=_handle, args=(request,), daemon=True).start()

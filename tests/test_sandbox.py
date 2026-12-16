@@ -6,13 +6,13 @@ from tests.conftest import Config, acceptance
 @acceptance(group="sandbox")
 async def test_symlink_attachment_excluded(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
     result = await execute(
-        client, api_url, "python", "import os\nos.symlink('/etc/passwd', 'leak')\nprint('linked')",
+        client, api_url, "python", "import os\nos.symlink('/etc/passwd', 'output/leak')\nprint('linked')",
         session_id=session_id,
     )
     print(f"Execute symlink creation: output={result['output']!r} files={list(result['files'])}")
     assert "leak" not in result["files"], "a symlink was exposed as an execute attachment"
 
-    async with client.get(f"{api_url}/sessions/{session_id}/files/leak") as response:
+    async with client.get(f"{api_url}/sessions/{session_id}/files/output/leak") as response:
         assert response.status == 404, f"Expected 404 reading a symlink, got {response.status}"
     print("GET symlinked file -> 404 (symlink not followed, as expected)")
 
@@ -180,7 +180,7 @@ async def test_output_truncation(client: aiohttp.ClientSession, api_url: str, cf
         "import sys\n"
         f"chunk = 'x' * (1024 * 1024)\nfor _ in range({target_mib}):\n    sys.stdout.write(chunk)\n"
         "sys.stdout.flush()\n"
-        "open('finished.txt', 'w').write('the run still completed')",
+        "open('output/finished.txt', 'w').write('the run still completed')",
         session_id=session_id,
     )
     print(f"Output probe: wrote {target_mib}MiB, got back {len(result['output'])} bytes, "

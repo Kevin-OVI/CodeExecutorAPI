@@ -15,7 +15,7 @@ async def test_execution_timeout(client: aiohttp.ClientSession, api_url: str, cf
     result = await execute(
         client, api_url, "python",
         "import sys, time\n"
-        "open('written_before_timeout.txt', 'w').write('partial work')\n"
+        "open('output/written_before_timeout.txt', 'w').write('partial work')\n"
         "print('printed before the timeout', flush=True)\n"
         f"time.sleep({cfg.execution_timeout * 4 + 10})\n"
         "print('this line is never reached')",
