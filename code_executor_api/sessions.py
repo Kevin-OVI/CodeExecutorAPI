@@ -64,6 +64,10 @@ class QuotaSetupFailed(Exception):
 _PROJECT_ID_BASE = 1000
 _PROJECT_ID_MAX = 2 ** 31 - 1
 
+# Must match the helper's session directory prefix (`fs_helper._SESSION_PREFIX`): the names the
+# file helper generates are the names the stale-session sweep looks for on disk.
+_SESSION_DIRECTORY_PREFIX = "code_executor_session_"
+
 
 async def _run_xfs_quota(*args: str) -> tuple[int, str, str]:
     try:
@@ -585,3 +589,38 @@ class SessionManager:
                 await self._delete(session)
             except Exception:
                 LOGGER.exception("Failed to delete session %s during shutdown", session.id)
+
+    def _stale_directory_names(self) -> list[str]:
+        """The session directories on disk, whatever the registry says about them. Blocking."""
+        try:
+            entries_iterator = os.scandir(self._fs_helper.session_root)
+        except FileNotFoundError:
+            return []
+        names: list[str] = []
+        with entries_iterator as entries:
+            for entry in entries:
+                # Foreign entries and symlinks are left alone: only directories named like a
+                # session belong to this server, and the helper rejects any other name anyway.
+                if entry.name.startswith(_SESSION_DIRECTORY_PREFIX) and entry.is_dir(follow_symlinks=False):
+                    names.append(entry.name)
+        return names
+
+    async def remove_stale_sessions(self) -> int:
+        """Remove every session directory on disk, and return how many are still there.
+
+        `_delete` drops a session from the registry even when its directory survived, so the
+        registry cannot say what is left; only the session root can. This pass catches every
+        such leftover - from a failed request, sweep, eviction or shutdown, or from a run that
+        never got to clean up at all - and removes it through the helper, which restarts on the
+        first call after dying. Valid only when no session is live: at startup, before the
+        server accepts requests, and at shutdown, after `delete_all`.
+        """
+        stale = await asyncio.to_thread(self._stale_directory_names)
+        for name in stale:
+            try:
+                await self._fs_helper.call("remove_tree", session=name)
+            except OSError:
+                LOGGER.exception("Failed to remove stale session directory %s", name)
+            else:
+                LOGGER.info("Removed stale session directory %s", name)
+        return len(await asyncio.to_thread(self._stale_directory_names))

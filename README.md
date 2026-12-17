@@ -83,6 +83,13 @@ Startup fails with a missing-variable error when `SESSION_QUOTA_MOUNTPOINT` is n
 python app.py --no-session-quota
 ```
 
+On shutdown the server deletes every session directory through the file helper, then re-lists the session root and retries whatever survived, so the final log line reports the state of the disk rather than the state of the registry. On startup it removes any session directory still there - the leftovers of a crash, a kill, or an earlier shutdown that could not finish. Both passes delete *every* `code_executor_session_*` directory under `SESSION_ROOT_DIRECTORY`, which is therefore exclusive to one server instance: a second deployment gets its own root, like it already gets its own port.
+
+Under systemd, that contract needs two directives in the unit (the sandbox VM's unit has them, added by its setup script):
+
+- `KillMode=mixed` - the default `control-group` SIGTERMs the whole cgroup at once, killing the file helper at the very moment the shutdown hook needs it. `mixed` signals only the API process; the helper and any running container stay alive until it exits, which is after cleanup stopped them.
+- `TimeoutStopSec` above aiohttp's 60s graceful window (the VM uses 90) - the API waits that long for in-flight requests before deleting sessions, and a shorter stop budget SIGKILLs it before cleanup starts.
+
 ## Configuration
 
 Read from the environment at import (see `code_executor_api/config.py`). A malformed value fails startup rather than surfacing later as a `500`, and nothing re-reads the environment afterwards, so changing one means restarting the server.

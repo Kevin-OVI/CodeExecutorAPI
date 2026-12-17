@@ -15,6 +15,9 @@ async def on_startup(app: web.Application) -> None:
     # Raises if the helper cannot start, which keeps the server from starting: without it no
     # session file can be created, read or removed.
     await fs_helper.start()
+    # No session is live yet, so any session directory on disk is a leftover from an earlier
+    # run that could not delete it - a crash, a kill, or a helper lost mid-shutdown.
+    await session_manager.remove_stale_sessions()
     session_manager.start_sweep()
     LOGGER.info("Server startup complete: file helper and session sweep task started")
 
@@ -23,10 +26,20 @@ async def on_cleanup(app: web.Application) -> None:
     session_manager: SessionManager = app["session_manager"]
     await session_manager.stop_sweep()
     await session_manager.delete_all()
-    # After delete_all, which removes the session trees through the helper.
+    # After delete_all, which removes the session trees through the helper. It drops a session
+    # from the registry even when its directory survived, so the final count comes from the
+    # session root itself - the pass below also retries those removals, through a helper the
+    # first call restarts if the old one died.
+    remaining = await session_manager.remove_stale_sessions()
     fs_helper: FsHelper = app["fs_helper"]
     await fs_helper.stop()
-    LOGGER.info("Server shutdown complete: all sessions deleted")
+    if remaining:
+        LOGGER.error(
+            "Server shutdown incomplete: %d session directories remain under %s",
+            remaining, fs_helper.session_root,
+        )
+    else:
+        LOGGER.info("Server shutdown complete: all sessions deleted")
 
 
 def create_app() -> web.Application:
