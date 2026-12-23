@@ -74,6 +74,11 @@ async def test_session_deletion(client: aiohttp.ClientSession, api_url: str, cfg
 
 @acceptance(group="core")
 async def test_execute_persistence(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
+    """A session keeps its directory across executions; its output directory does not.
+
+    What a run leaves at the session root is there for the next one to read, while `output`
+    is emptied before every run, so its files describe the run that just finished.
+    """
     async with client.put(f"{api_url}/sessions/{session_id}/files/hello.txt", data=b"hello world") as response:
         assert response.status == 204, f"PUT hello.txt (fixture) failed: {response.status}"
 
@@ -85,16 +90,22 @@ async def test_execute_persistence(client: aiohttp.ClientSession, api_url: str, 
     )
     print(f"Execute #1: output={result['output']!r} return_code={result['return_code']} "
           f"files={list(result['files'])}")
-    assert result["files"].get("upper.txt") == b"HELLO WORLD", "output/upper.txt was not persisted correctly"
+    assert result["files"].get("upper.txt") == b"HELLO WORLD", "output/upper.txt was not returned as a result"
 
-    result = await execute(client, api_url, "python", "import os\nos.remove('output/upper.txt')\nprint('removed')", session_id=session_id)
+    result = await execute(
+        client, api_url, "python",
+        "with open('hello.txt') as f:\n    data = f.read()\nprint('read', data)",
+        session_id=session_id,
+    )
     print(f"Execute #2: output={result['output']!r} files={list(result['files'])}")
+    assert result["return_code"] == 0, f"Reading the session file in a second run failed: {result['output']!r}"
+    assert "hello world" in result["output"], f"The session file did not survive the first run: {result['output']!r}"
     assert "deleted_files" not in result, "deleted_files must be gone from the response JSON"
-    assert result["files"] == {}, "A deleted output file must vanish from the results"
+    assert result["files"] == {}, "A previous run's output file must not come back on the next one"
 
     async with client.get(f"{api_url}/sessions/{session_id}/files/output/upper.txt") as response:
-        assert response.status == 404, f"Expected 404 after the delete, got {response.status}"
-    print("The deleted output file is gone from the session and the results (as expected)")
+        assert response.status == 404, f"Expected 404 for a previous run's output file, got {response.status}"
+    print("The previous run's output file is gone from the session and the results (as expected)")
 
 
 @acceptance(group="core")
@@ -487,8 +498,8 @@ async def test_interrupted_put_leaves_original(client: aiohttp.ClientSession, ap
 
     The body streams to a hidden temp file which is only renamed into place once it is whole,
     so an interrupted upload has nothing to commit. The temp file lands in the target file's
-    parent directory, so staging an upload into the output directory is what turns a leftover
-    into an attachment on the next run.
+    parent directory, so the listing of the output directory is where a leftover would show up
+    before the next execution empties it.
     """
     files = f"{api_url}/sessions/{session_id}/files"
     async with client.put(f"{files}/output/precious.txt", data=b"original bytes") as response:
@@ -516,12 +527,14 @@ async def test_interrupted_put_leaves_original(client: aiohttp.ClientSession, ap
     )
     print("The original file is byte-identical after the interrupted PUT (as expected)")
 
-    result = await execute(client, api_url, "bash", "true", session_id=session_id)
-    debris = [name for name in result["files"] if name.startswith(".code_executor_upload_")]
-    assert not debris, f"An interrupted PUT left its staging file behind: {debris}"
     async with client.get(f"{files}/output") as response:
         names = [entry["name"] for entry in (await response.json())["entries"]]
     assert not [n for n in names if n.startswith(".code_executor_upload_")], (
         f"An interrupted PUT left a staging file in the output directory: {names}"
     )
     print("No staging file left behind (as expected)")
+
+    # The next execution starts from an empty output directory, staging file or not.
+    result = await execute(client, api_url, "bash", "true", session_id=session_id)
+    assert result["files"] == {}, f"The emptied output directory returned files: {sorted(result['files'])}"
+    print("The next execution returns an empty output directory (as expected)")

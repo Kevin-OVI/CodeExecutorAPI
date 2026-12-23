@@ -37,20 +37,20 @@ async def test_result_attachment_cap(client: aiohttp.ClientSession, api_url: str
     # A session over the attachment cap must stay usable, not become permanently broken.
     result = await execute(client, api_url, "bash", "echo still-alive", session_id=session_id)
     assert result["return_code"] == 0, f"Follow-up execute on a large session failed: {result}"
-    assert len(result["files"]) == cfg.max_result_attachments, (
-        f"A no-op run over a full output directory must still cap its attachments: {len(result['files'])}"
+    assert result["files"] == {} and result["omitted_files"] == [], (
+        f"A no-op run over a previously full output directory must return nothing: {sorted(result['files'])}"
     )
-    print("Follow-up execute on the same over-cap session -> ok, attachments capped")
+    print("Follow-up execute on the same over-cap session -> ok, output directory emptied")
 
 
 @acceptance(group="results")
 async def test_output_directory_semantics(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
     """Only regular files directly in the output directory come back as attachments.
 
-    The API creates `output` before every execution, so the code writes into it with no
-    `mkdir`. Everything else - files elsewhere in the session, subdirectories of `output`
-    (and their contents), hidden $HOME noise - stays reachable through the files API and
-    out of the response.
+    The API creates and empties `output` before every execution, so the code writes into it
+    with no `mkdir`. Everything else - files elsewhere in the session, subdirectories of
+    `output` (and their contents), hidden $HOME noise - stays reachable through the files API
+    and out of the response.
     """
     result = await execute(
         client, api_url, "bash",
@@ -79,48 +79,62 @@ async def test_output_directory_semantics(client: aiohttp.ClientSession, api_url
 
 
 @acceptance(group="results")
-async def test_output_files_resent_unchanged(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
-    """Every run returns the whole output directory; there is no change detection.
+async def test_output_files_cleared_between_runs(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
+    """The output directory is emptied before every execution.
 
-    A file seeded through the files API and one a previous run wrote must both come back
-    on every execution, byte-identical, and `deleted_files` is gone from the response.
+    A run's response describes that run alone: a file an earlier run wrote, or one a `PUT`
+    put into `output` beforehand, is not returned again. The clearing is confined to `output`,
+    so the rest of the session keeps what the execution before it left there.
     """
     async with client.put(f"{api_url}/sessions/{session_id}/files/output/seeded.txt", data=b"seeded") as response:
-        assert response.status == 204, f"PUT failed: {response.status}"
+        assert response.status == 204, f"PUT output/seeded.txt failed: {response.status}"
+    async with client.put(f"{api_url}/sessions/{session_id}/files/input.txt", data=b"input") as response:
+        assert response.status == 204, f"PUT input.txt failed: {response.status}"
 
     result = await execute(client, api_url, "bash", "echo written > output/written.txt", session_id=session_id)
     assert result["return_code"] == 0, f"Writing an output file failed: {result['output']!r}"
     assert "deleted_files" not in result, "deleted_files must be gone from the response JSON"
-    assert result["files"].get("seeded.txt") == b"seeded", (
-        f"A pre-existing output file was not returned: {sorted(result['files'])}"
+    assert result["files"] == {"written.txt": b"written\n"}, (
+        f"The response must hold this run's files alone: {sorted(result['files'])}"
     )
-    assert result["files"].get("written.txt") == b"written\n", (
-        f"The run's own output file was not returned: {sorted(result['files'])}"
-    )
+    print(f"A file seeded before the run was dropped, the run's own file returned (got {sorted(result['files'])})")
 
     for attempt in (1, 2):
         result = await execute(client, api_url, "bash", "true", session_id=session_id)
+        assert result["return_code"] == 0, f"No-op run {attempt} failed: {result['output']!r}"
         assert "deleted_files" not in result, "deleted_files must be gone from the response JSON"
-        assert result["files"].get("seeded.txt") == b"seeded" and result["files"].get("written.txt") == b"written\n", (
-            f"No-op run {attempt} did not re-send the unchanged output files: {sorted(result['files'])}"
+        assert result["files"] == {} and result["omitted_files"] == [], (
+            f"No-op run {attempt} re-sent what the previous run left: {sorted(result['files'])}"
         )
-    print("No-op runs re-send the output directory unchanged (as expected)")
+    print("No-op runs return an empty output directory (as expected)")
+
+    for sub_path in ("output/seeded.txt", "output/written.txt"):
+        async with client.get(f"{api_url}/sessions/{session_id}/files/{sub_path}") as response:
+            assert response.status == 404, (
+                f"{sub_path} survived the clearing of the output directory: {response.status}"
+            )
+    print("The cleared files are gone from the session too (as expected)")
+
+    async with client.get(f"{api_url}/sessions/{session_id}/files/input.txt") as response:
+        assert response.status == 200, f"The clearing must not reach outside output/: {response.status}"
+        assert await response.read() == b"input", "A file outside the output directory was altered"
+    print("A file outside the output directory is untouched (as expected)")
 
 
 @acceptance(group="results")
 async def test_output_file_deletion(client: aiohttp.ClientSession, api_url: str, cfg: Config, session_id: str) -> None:
-    """A deleted output file is simply absent from the next response."""
-    result = await execute(client, api_url, "bash", "echo here > output/gone.txt", session_id=session_id)
-    assert result["return_code"] == 0, f"Creating output/gone.txt failed: {result['output']!r}"
-    assert result["files"].get("gone.txt") == b"here\n", f"gone.txt was not returned: {sorted(result['files'])}"
-
-    result = await execute(client, api_url, "bash", "rm output/gone.txt", session_id=session_id)
-    assert result["return_code"] == 0, f"Deleting output/gone.txt failed: {result['output']!r}"
-    assert "deleted_files" not in result, "deleted_files must be gone from the response JSON"
-    assert result["files"] == {} and result["omitted_files"] == [], (
-        f"A deleted output file must vanish from the results: {result['files']}"
+    """A file the code removes is simply absent from the response."""
+    result = await execute(
+        client, api_url, "bash",
+        "echo here > output/gone.txt && rm output/gone.txt && echo kept > output/kept.txt",
+        session_id=session_id,
     )
-    print("Deleted output file absent from the next response (as expected)")
+    assert result["return_code"] == 0, f"Writing and removing output files failed: {result['output']!r}"
+    assert "deleted_files" not in result, "deleted_files must be gone from the response JSON"
+    assert result["files"] == {"kept.txt": b"kept\n"} and result["omitted_files"] == [], (
+        f"A file the run removed must not be reported: {sorted(result['files'])}"
+    )
+    print("A removed output file is absent from the response (as expected)")
 
 
 # Names executed code can legally create that a Content-Disposition header cannot carry in a

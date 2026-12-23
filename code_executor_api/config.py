@@ -78,7 +78,7 @@ MAX_CODE_LENGTH = _read_int_env("MAX_CODE_LENGTH", 64 * 1024, min_value=1)  # by
 MAX_SESSION_SIZE = _read_int_env("MAX_SESSION_SIZE", 100 * 1024 * 1024, min_value=1)  # bytes
 MAX_SESSION_ENTRIES = _read_int_env("MAX_SESSION_ENTRIES", 32768, min_value=1)  # inodes (files + directories + symlinks), enforced as the XFS project quota's `ihard` and therefore only when SESSION_QUOTA_MOUNTPOINT is set
 MAX_RESULT_ATTACHMENTS = _read_int_env("MAX_RESULT_ATTACHMENTS", 256, min_value=1)  # files returned as `/execute` response parts; the rest are listed in `omitted_files`
-OUTPUT_DIRECTORY = "output"  # session subdirectory whose regular files `/execute` returns, created before every execution; `/app/<name>` inside the container
+OUTPUT_DIRECTORY = "output"  # session subdirectory whose regular files `/execute` returns, created and emptied before every execution; `/app/<name>` inside the container
 MAX_SESSIONS = _read_int_env("MAX_SESSIONS", 64, min_value=1)
 MAX_CONCURRENT_EXECUTIONS = _read_int_env("MAX_CONCURRENT_EXECUTIONS", 4, min_value=1)
 CONTAINER_PIDS_LIMIT = _read_int_env("CONTAINER_PIDS_LIMIT", 128, min_value=1)

@@ -234,6 +234,15 @@ class Session:
         """
         await self._call("ensure_directory", sub_path=normalize_sub_path(sub_path))
 
+    async def clear_directory(self, sub_path: str) -> None:
+        """Remove everything inside `sub_path`, keeping the directory itself.
+
+        The directory keeps its inode, its owner and its mode, so a run that locked it down
+        and then failed leaves nothing for the next caller to repair. A name held by anything
+        but a directory raises `OSError(EEXIST)`, as `ensure_directory` does.
+        """
+        await self._call("clear_directory", sub_path=normalize_sub_path(sub_path))
+
     async def list_directory(self, sub_path: str) -> dict[str, Any]:
         """List one directory level, without following symlinks anywhere along the path.
 

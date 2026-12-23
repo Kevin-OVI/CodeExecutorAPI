@@ -290,44 +290,67 @@ def _ensure_directory(args: dict[str, Any]) -> tuple[Any, int | None]:
     return None, None
 
 
+def _clear_directory(args: dict[str, Any]) -> tuple[Any, int | None]:
+    """Empty the directory `sub_path` names, keeping the directory itself.
+
+    The directory keeps its inode, its owner and its mode, so a run that locked it down and
+    then failed leaves the next execution nothing to repair. A name held by anything but a
+    directory - a symlink, a regular file - reports EEXIST, as `ensure_directory` does, since
+    replacing what executed code left there is the caller's decision to make.
+    """
+    occupied = OSError(errno.EEXIST, os.strerror(errno.EEXIST))
+    with _open_parent(args) as (parent_fd, name):
+        directory_fd = _open_child_directory(parent_fd, name, create=False, occupied=occupied)
+        try:
+            _remove_entries(directory_fd)
+        finally:
+            os.close(directory_fd)
+    return None, None
+
+
 def _remove_tree(args: dict[str, Any]) -> tuple[Any, int | None]:
-    """Remove a session tree, bottom-up, without ever following a symlink.
+    """Remove a session tree, bottom-up, without ever following a symlink."""
+    session_fd = _open_session(args)
+    try:
+        _remove_entries(session_fd)
+    finally:
+        os.close(session_fd)
+    os.rmdir(_session_name(args), dir_fd=_root_fd)
+    return None, None
+
+
+def _remove_entries(directory_fd: int) -> None:
+    """Remove everything inside `directory_fd`, leaving the directory itself in place.
 
     Every directory is opened with `O_NOFOLLOW` relative to its parent's descriptor, and every
     entry is removed with `unlink`/`rmdir` relative to its parent's descriptor; a symlink is
     unlinked, never traversed. Executed code owns the files it creates, including their
     permission bits, so it can leave behind a mode-000 directory: `CAP_DAC_OVERRIDE`, which the
     helper always keeps, gets past that, and `CAP_FOWNER` past a sticky bit. One descriptor per
-    level is kept open.
+    level is kept open, and the caller keeps ownership of the descriptor it passed in.
     """
-    session = _session_name(args)
-    session_fd = _open_session(args)
-    try:
-        session_names = os.listdir(session_fd)
-    except BaseException:
-        os.close(session_fd)
-        raise
-    # Each level: its descriptor, its name in its parent, and the entries still to remove.
-    stack: list[tuple[int, str, list[str]]] = [(session_fd, session, session_names)]
+    # Each level below the root: its descriptor, its name in its parent, and the entries still
+    # to remove. The root is `(directory_fd, None, ...)`: it is emptied but never removed.
+    stack: list[tuple[int, str | None, list[str]]] = [(directory_fd, None, os.listdir(directory_fd))]
     try:
         while stack:
-            directory_fd, directory_name, remaining = stack[-1]
+            current_fd, current_name, remaining = stack[-1]
             if not remaining:
                 stack.pop()
-                os.close(directory_fd)
-                parent_fd = stack[-1][0] if stack else _root_fd
-                os.rmdir(directory_name, dir_fd=parent_fd)
+                if current_name is not None:
+                    os.close(current_fd)
+                    os.rmdir(current_name, dir_fd=stack[-1][0])
                 continue
             name = remaining.pop()
             try:
-                os.unlink(name, dir_fd=directory_fd)
+                os.unlink(name, dir_fd=current_fd)
                 continue
             except FileNotFoundError:
                 continue
             except IsADirectoryError:
                 pass
             try:
-                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=directory_fd)
+                child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=current_fd)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -335,7 +358,7 @@ def _remove_tree(args: dict[str, Any]) -> tuple[Any, int | None]:
                     raise
                 # No longer a directory: executed code swapped it after the unlink attempt.
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=directory_fd)
+                    os.unlink(name, dir_fd=current_fd)
                 continue
             try:
                 child_names = os.listdir(child_fd)
@@ -344,9 +367,10 @@ def _remove_tree(args: dict[str, Any]) -> tuple[Any, int | None]:
                 raise
             stack.append((child_fd, name, child_names))
     finally:
-        for directory_fd, _, _ in stack:
-            os.close(directory_fd)
-    return None, None
+        # The root's descriptor belongs to the caller; only the levels opened here are closed.
+        for level_fd, level_name, _ in stack:
+            if level_name is not None:
+                os.close(level_fd)
 
 
 def _ping(args: dict[str, Any]) -> tuple[Any, int | None]:
@@ -364,6 +388,7 @@ _OPERATIONS: dict[str, Callable[[dict[str, Any]], tuple[Any, int | None]]] = {
     "delete": _delete,
     "list": _list,
     "ensure_directory": _ensure_directory,
+    "clear_directory": _clear_directory,
     "remove_tree": _remove_tree,
 }
 

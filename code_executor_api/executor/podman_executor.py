@@ -127,9 +127,10 @@ async def _remove_container(container_name: str) -> bool:
 class ExecutionEnvironment:
     """One container run against a session.
 
-    Construct it with the session's output directory already in place, so executed code
-    can write its results there without creating anything. It takes no lock; the caller's
-    session lock is what keeps a concurrent write out.
+    Construct it with the session's output directory in place and empty, so executed code
+    can write its results there without creating anything, and the only files it holds
+    afterwards are the run's own. It takes no lock; the caller's session lock is what keeps a
+    concurrent write out.
     """
 
     __slots__ = ("session", "language", "code", "internet_access", "container_name")
@@ -248,7 +249,12 @@ class ExecutionEnvironment:
 
 
 async def run_code_async(session: Session, language: str, code: str, *, internet_access: bool) -> CodeExecutionResult:
+    # The output directory describes one execution: a result is whatever this run left there,
+    # so what a previous run - or a write through the files API - put in it is removed before
+    # the container starts, and cannot come back as this run's output. Ensuring it first keeps
+    # a missing directory working and a non-directory at that name the same error as before.
     await session.ensure_directory(OUTPUT_DIRECTORY)
+    await session.clear_directory(OUTPUT_DIRECTORY)
     environment = ExecutionEnvironment(session, language, code, internet_access)
     execution_result = await environment.run_container()
     output_files = await _collect_output_files(session)
